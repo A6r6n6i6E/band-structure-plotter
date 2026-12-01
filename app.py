@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Band Structure Plotter + DOS v4.1
+# Band Structure Plotter + DOS v4.2
 # Uruchom: python -m streamlit run app.py
 # Wymaga dotychczasowych bibliotek: streamlit>=1.32, matplotlib>=3.8, numpy>=1.26.
 # Pasma: x E, puste linie oddzielają pasma. DOS: jawnie wybrane kolumny E i DOS.
@@ -212,7 +212,6 @@ def decode_sources(encoded):
             raise ValueError(f'Plik „{name}” ma niepoprawne kodowanie Base64 w projekcie.') from exc
     return decoded
 
-
 import copy
 import gzip
 import hashlib
@@ -236,7 +235,7 @@ FOOTER = 'Uwaga: Zapisując nowy projekt nadaj mu nową nazwę w zakładce " Pro
 
 def default_global_config():
     return {
-        'ncols': 1, 'share_y': True, 'normalize_x': True,
+        'ncols': 1, 'share_y': True, 'share_y_label': False, 'normalize_x': True,
         'ylabel': 'E - E_ref (eV)', 'xlabel': '', 'ymin': -2.0, 'ymax': 3.0,
         'k_labels_raw': 'Γ,M,K,Γ', 'k_positions_raw': '0,0.366,0.577,1',
         'font_family': 'DejaVu Sans', 'suptitle': '', 'suptitle_size': 14,
@@ -251,7 +250,8 @@ def default_global_config():
         'margin_right': 0.98, 'margin_bottom': 0.14, 'margin_top': 0.90,
         'title_pad': 8, 'spine_width': 0.9, 'grid_y': False,
         'tick_direction': 'out', 'legend': True, 'legend_loc': 'best',
-        'legend_fontsize': 9, 'show_dos': True,
+        'legend_fontsize': 9, 'show_dos': True, 'show_single_dos': False,
+        'single_dos_source': 'both',
         'band_width_ratio': 3.0, 'dos_width_ratio': 1.2, 'inner_wspace': 0.16,
         'dos_xlabel': 'DOS (states/eV)', 'dos_auto_xlim': True,
         'dos_common_xlim': True, 'dos_xmin': 0.0, 'dos_xmax': 10.0,
@@ -267,7 +267,7 @@ def default_panel_config(name, order):
         'base_alpha': 1.0, 'base_style': '-', 'base_label': 'noSOC',
         'soc_color': '#D62728', 'soc_line_width': 0.8,
         'soc_alpha': 1.0, 'soc_style': '--', 'soc_label': 'SOC',
-        'dos_base_title': 'DOS noSOC', 'dos_soc_title': 'DOS SOC',
+        'dos_base_title': 'DOS noSOC', 'dos_soc_title': 'DOS SOC', 'dos_single_title': 'DOS',
         'dos_base': [], 'dos_soc': [],
     }
 
@@ -382,6 +382,12 @@ def load_project_dict(project):
     doc['global'] = _validate_defaults(project.get('global', {}), default_global_config(), 'Ustawienia globalne')
     if version < 4 and 'show_dos' not in project.get('global', {}):
         doc['global']['show_dos'] = False
+    # Legacy projects have only show_dos/share_y. New modes remain opt-in.
+    # Resolve inconsistent hand-edited JSON in favor of the explicitly new mode.
+    if doc['global']['show_single_dos']:
+        doc['global']['show_dos'] = False
+    if doc['global']['share_y_label']:
+        doc['global']['share_y'] = False
     for key in SOURCE_KEYS:
         doc[key] = decode_sources(project.get(key, {}))
         reader = cached_bands if key in ('base_files', 'soc_files') else cached_dos
@@ -419,6 +425,13 @@ def load_project_dict(project):
 
 def derived_settings(config):
     s = copy.deepcopy(config)
+    s.setdefault('show_single_dos', False)
+    s.setdefault('single_dos_source', 'both')
+    s.setdefault('share_y_label', False)
+    if s['show_single_dos']:
+        s['show_dos'] = False
+    if s['share_y_label']:
+        s['share_y'] = False
     try:
         s['k_positions'] = [float(x.strip()) for x in s['k_positions_raw'].split(',') if x.strip()]
     except ValueError as exc:
@@ -430,8 +443,10 @@ def derived_settings(config):
         raise ValueError('Pozycje k muszą być skończonymi liczbami.')
     if s['ymin'] >= s['ymax']:
         raise ValueError('Y min musi być mniejsze od Y max.')
-    if s['show_dos'] and not s['dos_auto_xlim'] and s['dos_xmin'] >= s['dos_xmax']:
+    if (s['show_dos'] or s['show_single_dos']) and not s['dos_auto_xlim'] and s['dos_xmin'] >= s['dos_xmax']:
         raise ValueError('DOS min musi być mniejsze od DOS max.')
+    if s['single_dos_source'] not in ('both', 'base', 'soc'):
+        raise ValueError('Wybierz zawartość jednego panelu DOS: noSOC, SOC lub oba.')
     if not (0 <= s['margin_left'] < s['margin_right'] <= 1 and
             0 <= s['margin_bottom'] < s['margin_top'] <= 1):
         raise ValueError('Marginesy figury mają nieprawidłową kolejność.')
@@ -598,7 +613,6 @@ def save_gist_project(project, token, target_id=None):
     target_id = clean_gist_id(target_id)
     return gist_api('PATCH', f'https://api.github.com/gists/{target_id}', token, payload)
 
-
 import math
 
 import matplotlib as mpl
@@ -607,6 +621,25 @@ import numpy as np
 from matplotlib.gridspec import GridSpecFromSubplotSpec
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
+
+
+class _AxisLabelExtent(mpl.artist.Artist):
+    """Include a full xlabel in tight exports without drawing it a second time.
+
+    Axes layout intentionally ignores the horizontal extent of x-axis labels.
+    A long label under one narrow DOS panel can therefore run outside the saved
+    figure. This extent-only artist lets the Figure include that text in its
+    crop while the Axis remains responsible for drawing and positioning it.
+    """
+
+    def __init__(self, label):
+        super().__init__()
+        self._label = label
+
+    def get_tightbbox(self, renderer=None):
+        if self._label.get_visible() and self._label.get_text():
+            return self._label.get_window_extent(renderer)
+        return None
 
 
 def _dos_values_in_window(curves, ymin, ymax):
@@ -648,8 +681,32 @@ def _automatic_dos_xlim(curves, ymin, ymax):
     return (lo - pad if lo < 0 else 0.0, hi + pad if hi > 0 else 0.0)
 
 
+def _label_dos_block(fig, axes, text, fontsize):
+    """One xlabel centered below the visible DOS block, with automatic y layout.
+
+    Only the x coordinate changes. Matplotlib still positions the label below
+    the tick-label bounding boxes in display units on every draw/export. This
+    remains correct when the figure size, font, or export DPI changes.
+    """
+    if not axes:
+        return
+    first = axes[0]
+    _ = first.set_xlabel(mathtext_label(text), fontsize=fontsize)
+    _ = fig.add_artist(_AxisLabelExtent(first.xaxis.label))
+    for other in axes[1:]:
+        _ = other.set_xlabel('')
+    if len(axes) > 1:
+        left = first.get_position()
+        right = axes[-1].get_position()
+        center = (left.x0 + right.x1) / 2.0
+        first.xaxis.label.set_x((center - left.x0) / left.width)
+        first.xaxis.label.set_horizontalalignment('center')
+        # The common baseline includes tick labels on both DOS axes.
+        fig.align_xlabels(axes)
+
+
 def make_figure(panel_records, settings):
-    """Plot material groups: bands | DOS noSOC | DOS SOC.
+    """Plot material groups with zero, one, or two adjoining DOS panels.
 
     A group is one item in ``panel_records``. DOS curves are dictionaries with
     energy, density, label, color, line_width, line_style and alpha. Their
@@ -665,7 +722,14 @@ def make_figure(panel_records, settings):
     count = len(panel_records)
     ncols = max(1, min(int(settings.get('ncols', 1)), count))
     nrows = math.ceil(count / ncols)
-    show_dos = bool(settings.get('show_dos', False))
+    single_dos = bool(settings.get('show_single_dos', False))
+    dos_count = 1 if single_dos else 2 if settings.get('show_dos', False) else 0
+    single_source = settings.get('single_dos_source', 'both')
+    if single_source not in ('both', 'base', 'soc'):
+        raise ValueError('Wybierz DOS noSOC, SOC albo oba warianty na jednym panelu.')
+    share_label_only = bool(settings.get('share_y_label', False))
+    hide_repeated_y_ticks = bool(settings.get('share_y', True)) and not share_label_only
+    share_energy = share_label_only or hide_repeated_y_ticks
     family = settings.get('font_family', 'DejaVu Sans')
     fontset = 'stix' if family in ('STIXGeneral', 'DejaVu Serif', 'serif') else 'dejavusans'
     rc = {
@@ -697,19 +761,16 @@ def make_figure(panel_records, settings):
             for index, record in enumerate(panel_records):
                 row, col = divmod(index, ncols)
                 panel = record['config']
-                share_axis = first_energy_axis if settings.get('share_y', True) else None
-                if show_dos:
+                share_axis = first_energy_axis if share_energy else None
+                if dos_count:
                     inner = GridSpecFromSubplotSpec(
-                        1, 3, subplot_spec=outer[row, col],
-                        width_ratios=[
-                            float(settings.get('band_width_ratio', 3.0)),
-                            float(settings.get('dos_width_ratio', 1.1)),
-                            float(settings.get('dos_width_ratio', 1.1)),
-                        ],
+                        1, 1 + dos_count, subplot_spec=outer[row, col],
+                        width_ratios=[float(settings.get('band_width_ratio', 3.0))] +
+                                     [float(settings.get('dos_width_ratio', 1.1))] * dos_count,
                         wspace=float(settings.get('inner_wspace', 0.12)),
                     )
                     ax = fig.add_subplot(inner[0, 0], sharey=share_axis)
-                    dos_axes = [fig.add_subplot(inner[0, j], sharey=ax) for j in (1, 2)]
+                    dos_axes = [fig.add_subplot(inner[0, j], sharey=ax) for j in range(1, dos_count + 1)]
                 else:
                     ax = fig.add_subplot(outer[row, col], sharey=share_axis)
                     dos_axes = []
@@ -792,10 +853,10 @@ def make_figure(panel_records, settings):
                     _ = ax.set_xticks(tick_positions)
                     _ = ax.set_xticklabels(tick_labels, fontsize=tick_size)
                 _ = ax.set_title(mathtext_label(panel.get('title', '')), fontsize=title_size, pad=label_pad)
-                if not settings.get('share_y', True) or col == 0:
+                if not share_energy or col == 0:
                     _ = ax.set_ylabel(mathtext_label(settings.get('ylabel', 'Energy (eV)')), fontsize=label_size)
-                else:
-                    ax.tick_params(axis='y', labelleft=False)
+                # Sharing a label must not suppress the values at other materials.
+                ax.tick_params(axis='y', labelleft=not hide_repeated_y_ticks or col == 0)
                 if settings.get('xlabel') and index + ncols >= count:
                     _ = ax.set_xlabel(mathtext_label(settings['xlabel']), fontsize=label_size)
                 if settings.get('legend', True) and len(legend_handles) > 1:
@@ -806,29 +867,45 @@ def make_figure(panel_records, settings):
                     )
 
                 dos_lists = [record.get('dos_base') or [], record.get('dos_soc') or []]
-                if show_dos:
+                if dos_count:
+                    if dos_count == 2:
+                        dos_plots = [
+                            ([(curve, 'base') for curve in dos_lists[0]], panel.get('dos_base_title', 'DOS noSOC')),
+                            ([(curve, 'soc') for curve in dos_lists[1]], panel.get('dos_soc_title', 'DOS SOC')),
+                        ]
+                    else:
+                        selected_curves = []
+                        if single_source in ('both', 'base'):
+                            selected_curves.extend((curve, 'base') for curve in dos_lists[0])
+                        if single_source in ('both', 'soc'):
+                            selected_curves.extend((curve, 'soc') for curve in dos_lists[1])
+                        dos_plots = [(selected_curves, panel.get('dos_single_title', 'DOS'))]
+                    visible_curves = [curve for entries, _ in dos_plots for curve, _ in entries]
+                    distinguish_channels = (dos_count == 1 and single_source == 'both'
+                                            and bool(dos_lists[0]) and bool(dos_lists[1]))
                     if not settings.get('dos_auto_xlim', True):
                         shared_dos_limits = (float(settings.get('dos_xmin', 0)), float(settings.get('dos_xmax', 10)))
                         if shared_dos_limits[0] >= shared_dos_limits[1]:
                             raise ValueError('Dolna granica osi DOS musi być mniejsza od górnej.')
                     elif settings.get('dos_common_xlim', False):
-                        shared_dos_limits = _automatic_dos_xlim(dos_lists[0] + dos_lists[1], ymin, ymax)
+                        shared_dos_limits = _automatic_dos_xlim(visible_curves, ymin, ymax)
                     else:
                         shared_dos_limits = None
-                    for dos_ax, curves, channel, title in zip(
-                        dos_axes, dos_lists, ('base', 'soc'),
-                        (panel.get('dos_base_title', 'DOS noSOC'), panel.get('dos_soc_title', 'DOS SOC')),
-                    ):
-                        for curve in curves:
+                    for dos_ax, (entries, title) in zip(dos_axes, dos_plots):
+                        curves = [curve for curve, _ in entries]
+                        for curve, channel in entries:
                             energy = np.asarray(curve['energy'], dtype=float)
                             density = np.asarray(curve['density'], dtype=float)
                             color = curve.get('color', '#000000' if channel == 'base' else '#D62728')
                             alpha = float(curve.get('alpha', 1.0))
+                            curve_label = curve.get('label', 'DOS')
+                            if distinguish_channels:
+                                curve_label += ' (noSOC)' if channel == 'base' else ' (SOC)'
                             _ = dos_ax.plot(
                                 density, energy, color=color,
                                 linewidth=float(curve.get('line_width', 0.8)),
                                 linestyle=curve.get('line_style', '-' if channel == 'base' else '--'),
-                                alpha=alpha, label=mathtext_label(curve.get('label', 'DOS')), zorder=2,
+                                alpha=alpha, label=mathtext_label(curve_label), zorder=2,
                             )
                             if settings.get('dos_fill', False):
                                 _ = dos_ax.fill_betweenx(
@@ -840,7 +917,6 @@ def make_figure(panel_records, settings):
                         dos_ax.tick_params(axis='y', labelleft=False)
                         # Prune touching outer tick labels at narrow adjacent panels.
                         dos_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, prune='upper'))
-                        _ = dos_ax.set_xlabel(mathtext_label(settings.get('dos_xlabel', 'DOS (states/eV)')), fontsize=label_size)
                         _ = dos_ax.set_title(mathtext_label(title), fontsize=title_size, pad=label_pad)
                         if not curves:
                             _ = dos_ax.text(
@@ -853,6 +929,7 @@ def make_figure(panel_records, settings):
                                 fontsize=float(settings.get('legend_fontsize', 10)),
                                 frameon=True, framealpha=0.9,
                             )
+                    _label_dos_block(fig, dos_axes, settings.get('dos_xlabel', 'DOS (states/eV)'), label_size)
 
             if settings.get('suptitle'):
                 _ = fig.suptitle(
@@ -863,7 +940,6 @@ def make_figure(panel_records, settings):
         except Exception:
             plt.close(fig)
             raise
-
 
 import inspect
 
@@ -920,16 +996,44 @@ def _color(label, field, values, scope):
     values[field] = st.color_picker(label, value=mpl.colors.to_hex(values[field]), key=ui_key(scope, field))
 
 
+def layout_option_changed(field, other_field):
+    """Checkbox callbacks run before rerender, keeping widgets and JSON in sync."""
+    settings = st.session_state['_bp_doc']['global']
+    selected = bool(st.session_state[ui_key('global', field)])
+    settings[field] = selected
+    if selected:
+        settings[other_field] = False
+        st.session_state[ui_key('global', other_field)] = False
+
+
+def layout_checkbox(label, field, other_field, values, help):
+    values[field] = st.checkbox(label, value=bool(values[field]),
+                                key=ui_key('global', field),
+                                on_change=layout_option_changed, args=(field, other_field),
+                                help=help)
+
+
 def sidebar_controls(g, count):
     scope = 'global'
     with st.sidebar:
         st.header('Układ figury')
-        _check('Pokaż dwa panele DOS', 'show_dos', g, scope,
-               'Każdy zestaw: pasma | DOS noSOC | DOS SOC. Wyłączenie pozostawia same pasma.')
+        layout_checkbox('Pokaż dwa panele DOS', 'show_dos', 'show_single_dos', g,
+                        'Każdy zestaw: pasma | DOS noSOC | DOS SOC. Wyłącza tryb jednego panelu.')
+        layout_checkbox('Pokaż jeden panel DOS', 'show_single_dos', 'show_dos', g,
+                        'Każdy zestaw: pasma | jeden DOS. Wyłącza tryb dwóch paneli.')
+        if g['show_single_dos']:
+            _select('Zawartość jednego panelu DOS', 'single_dos_source', g, scope,
+                    ['both', 'base', 'soc'],
+                    lambda value: {'both': 'noSOC i SOC razem', 'base': 'Tylko noSOC', 'soc': 'Tylko SOC'}[value])
+        st.caption('Odznacz obie opcje DOS, aby wyświetlić same pasma.')
         g['ncols'] = min(max(1, int(g['ncols'])), count)
         _number('Zestawy w jednym wierszu', 'ncols', g, scope, 1, count, 1, integer=True)
-        _check('Wspólna oś energii między zestawami', 'share_y', g, scope)
-        st.caption('W obrębie zestawu pasma i oba DOS zawsze mają wspólną oś energii.')
+        layout_checkbox('Wspólna oś energii między zestawami', 'share_y', 'share_y_label', g,
+                        'Dotychczasowy tryb: opis oraz liczby tylko przy pierwszym wykresie pasmowym w każdym wierszu.')
+        layout_checkbox('Wspólna opisana oś energii między zestawami', 'share_y_label', 'share_y', g,
+                        'Wspólny opis po lewej stronie każdego wiersza, a wartości liczbowe przy każdym wykresie pasmowym.')
+        st.caption('Odznacz obie opcje osi, aby każdy wykres pasmowy miał własny opis i liczby. '
+                   'Pasma oraz DOS w jednym zestawie zawsze mają wspólną skalę energii.')
         _check('Normalizuj ścieżki k do 0–1', 'normalize_x', g, scope)
         with st.expander('Energia i punkty k', expanded=True):
             _text('Etykieta osi energii', 'ylabel', g, scope)
@@ -939,12 +1043,12 @@ def sidebar_controls(g, count):
             _text('Etykiety punktów k', 'k_labels_raw', g, scope)
             _text('Pozycje punktów k', 'k_positions_raw', g, scope,
                   'Liczby oddzielone przecinkami. Po wyłączeniu normalizacji podaj wartości w jednostkach pliku.')
-        with st.expander('Panele DOS', expanded=g['show_dos']):
+        with st.expander('Panele DOS', expanded=g['show_dos'] or g['show_single_dos']):
             _text('Etykieta osi poziomej DOS', 'dos_xlabel', g, scope,
                   'Jednostka musi odpowiadać danym. Aplikacja nie przelicza automatycznie DOS na atom ani komórkę.')
             _check('Automatyczny zakres DOS', 'dos_auto_xlim', g, scope)
             _check('Jednakowy zakres DOS noSOC i SOC', 'dos_common_xlim', g, scope,
-                   'Przy automatycznej skali dopasowuje oba panele danego zestawu do wspólnego maksimum.')
+                   'Przy dwóch panelach i automatycznej skali dopasowuje je do wspólnego zakresu.')
             _number('DOS min', 'dos_xmin', g, scope, disabled=g['dos_auto_xlim'])
             _number('DOS max', 'dos_xmax', g, scope, disabled=g['dos_auto_xlim'])
             _number('Względna szerokość pasm', 'band_width_ratio', g, scope, 0.1, 10.0)
@@ -1268,14 +1372,14 @@ def upload_controls(doc):
 
 
 def panel_controls(doc):
-    st.subheader('2. Zestawy: pasma + DOS noSOC + DOS SOC')
+    st.subheader('2. Zestawy: pasma i DOS')
     st.caption('Wybierz zestaw do edycji. Tytuły obsługują np. WSe_2, WSe_{17}Al oraz $E_F$.')
     by_name = {p['base_name']: p for p in doc['panels']}
     selected_name = st.selectbox('Edytowany zestaw', list(by_name), key=ui_key('panels', 'selected'))
     p = by_name[selected_name]
     st.button('Usuń ten zestaw', on_click=remove_selected_panel, args=(selected_name,),
               key=ui_key('panels', 'remove'),
-              help='Usuwa z siatki wybrane pasma oraz ich dwa panele DOS. Możesz cofnąć ostatnie usunięcie.')
+              help='Usuwa z siatki wybrane pasma oraz przypisane panele DOS. Możesz cofnąć ostatnie usunięcie.')
     scope = selected_name + ':panel'
     a, b = st.columns([1, 3])
     with a:
@@ -1283,6 +1387,8 @@ def panel_controls(doc):
         _number('Pozycja w siatce', 'order', p, scope, 1, len(by_name), 1, integer=True)
     with b:
         _text('Tytuł panelu pasm', 'title', p, scope)
+    if doc['global']['show_single_dos']:
+        _text('Tytuł pojedynczego panelu DOS', 'dos_single_title', p, scope)
     tabs = st.tabs(['Pasma noSOC', 'Pasma SOC', 'DOS noSOC', 'DOS SOC'])
     with tabs[0]:
         band_controls(p, 'base', list(doc['soc_files']))
@@ -1294,8 +1400,8 @@ def panel_controls(doc):
         dos_controls(p, 'base', doc['dos_base_files'])
     with tabs[3]:
         dos_controls(p, 'soc', doc['dos_soc_files'])
-    if not doc['global']['show_dos'] and (p['dos_base'] or p['dos_soc']):
-        st.info('Aby wyświetlić przypisane DOS, włącz „Pokaż dwa panele DOS” w lewym menu.')
+    if not (doc['global']['show_dos'] or doc['global']['show_single_dos']) and (p['dos_base'] or p['dos_soc']):
+        st.info('Aby wyświetlić przypisane DOS, włącz „Pokaż jeden panel DOS” lub „Pokaż dwa panele DOS” w lewym menu.')
     wide_table([
         {'Pozycja': i + 1, 'Tytuł': item['title'], 'Pasma SOC': item['soc_name'] or '—',
          'DOS noSOC': ', '.join(x['file'] for x in item['dos_base']) or '—',
@@ -1372,8 +1478,15 @@ def main():
     if '_bp_doc' not in st.session_state:
         st.session_state['_bp_doc'] = new_document()
     doc = st.session_state['_bp_doc']
+    # Streamlit can retain a running session when app.py is replaced on GitHub.
+    # Fill new optional settings without discarding that user's existing work.
+    for field, value in default_global_config().items():
+        doc['global'].setdefault(field, copy.deepcopy(value))
+    for index, panel in enumerate(doc['panels'], start=1):
+        for field, value in default_panel_config(panel['base_name'], index).items():
+            panel.setdefault(field, copy.deepcopy(value))
     st.title('Band Structure Plotter + DOS')
-    st.caption('Pasma, DOS noSOC i DOS SOC — trzy wyrównane panele dla każdego materiału.')
+    st.caption('Pasma oraz opcjonalnie jeden lub dwa panele DOS ze wspólną skalą energii.')
     token = project_controls(doc)
     panel_removal_notice(doc)
     upload_controls(doc)
