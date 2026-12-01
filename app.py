@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Band Structure Plotter + DOS v4
+# Band Structure Plotter + DOS v4.1
 # Uruchom: python -m streamlit run app.py
 # Wymaga dotychczasowych bibliotek: streamlit>=1.32, matplotlib>=3.8, numpy>=1.26.
 # Pasma: x E, puste linie oddzielają pasma. DOS: jawnie wybrane kolumny E i DOS.
@@ -1078,17 +1078,93 @@ def queue_document(project, gist=None):
     st.session_state['_bp_pending'] = {'doc': doc, 'gist': gist}
 
 
+def reset_project_widgets(selected_name=None):
+    """Start fresh uploader/widget instances after a structural project edit."""
+    st.session_state['_bp_revision'] = st.session_state.get('_bp_revision', 0) + 1
+    st.session_state.pop('_bp_exports', None)
+    for key in list(st.session_state.keys()):
+        if key.startswith('ui:'):
+            del st.session_state[key]
+    if selected_name is not None:
+        st.session_state[ui_key('panels', 'selected')] = selected_name
+
+
+def remove_panel_from_document(doc, base_name):
+    """Remove a material group, retaining shared SOC/DOS files and undo data."""
+    ordered = sorted(doc['panels'], key=lambda panel: panel['order'])
+    position = next((i for i, panel in enumerate(ordered) if panel['base_name'] == base_name), None)
+    if position is None or base_name not in doc['base_files']:
+        return None
+    removed = {'panel': copy.deepcopy(ordered[position]),
+               'source': doc['base_files'][base_name], 'position': position,
+               'ncols_before': doc['global']['ncols']}
+    del ordered[position]
+    del doc['base_files'][base_name]
+    for index, panel in enumerate(ordered, start=1):
+        panel['order'] = index
+    doc['panels'] = ordered
+    doc['global']['ncols'] = min(max(1, int(doc['global']['ncols'])), max(1, len(ordered)))
+    removed['ncols_after'] = doc['global']['ncols']
+    return removed
+
+
+def restore_panel_to_document(doc, removed):
+    """Undo only the last removal, preserving subsequent edits to other groups."""
+    name = removed['panel']['base_name']
+    if name in doc['base_files'] or any(p['base_name'] == name for p in doc['panels']):
+        return False
+    ordered = sorted(doc['panels'], key=lambda panel: panel['order'])
+    ordered.insert(min(removed['position'], len(ordered)), copy.deepcopy(removed['panel']))
+    for index, panel in enumerate(ordered, start=1):
+        panel['order'] = index
+    doc['base_files'][name] = removed['source']
+    doc['panels'] = ordered
+    if doc['global']['ncols'] == removed['ncols_after']:
+        doc['global']['ncols'] = min(max(1, int(removed['ncols_before'])), len(ordered))
+    return True
+
+
+def remove_selected_panel(base_name):
+    doc = st.session_state['_bp_doc']
+    removed = remove_panel_from_document(doc, base_name)
+    if removed is None:
+        return
+    st.session_state['_bp_deleted_panel'] = removed
+    remaining = doc['panels']
+    selected = remaining[min(removed['position'], len(remaining) - 1)]['base_name'] if remaining else None
+    # Reset uploaders as well: otherwise their old files would re-create the panel.
+    reset_project_widgets(selected)
+
+
+def undo_panel_removal():
+    removed = st.session_state.get('_bp_deleted_panel')
+    if removed and restore_panel_to_document(st.session_state['_bp_doc'], removed):
+        del st.session_state['_bp_deleted_panel']
+        reset_project_widgets(removed['panel']['base_name'])
+
+
+def panel_removal_notice(doc):
+    removed = st.session_state.get('_bp_deleted_panel')
+    if removed is None:
+        return
+    name = removed['panel']['base_name']
+    st.info(f'Usunięto zestaw „{removed["panel"]["title"]}” ({name}). Możesz cofnąć ostatnie usunięcie.')
+    name_reused = name in doc['base_files']
+    st.button('Cofnij usunięcie', on_click=undo_panel_removal,
+              key='undo_panel_removal', disabled=name_reused,
+              help='Przywraca ostatnio usunięty zestaw razem z jego ustawieniami i przypisaniami DOS.')
+    if name_reused:
+        st.caption('Ponownie dodano plik o tej samej nazwie. Cofnięcie jest wyłączone, aby zachować jego aktualne ustawienia.')
+
+
 def apply_pending_document():
     pending = st.session_state.pop('_bp_pending', None)
     if pending is None:
         return
     st.session_state['_bp_doc'] = pending['doc']
     st.session_state['_bp_loaded_gist'] = pending.get('gist')
-    st.session_state['_bp_revision'] = st.session_state.get('_bp_revision', 0) + 1
-    st.session_state.pop('_bp_exports', None)
-    for key in list(st.session_state.keys()):
-        if key.startswith('ui:'):
-            del st.session_state[key]
+    st.session_state.pop('_bp_deleted_panel', None)
+    reset_project_widgets()
 
 
 def project_controls(doc):
@@ -1197,6 +1273,9 @@ def panel_controls(doc):
     by_name = {p['base_name']: p for p in doc['panels']}
     selected_name = st.selectbox('Edytowany zestaw', list(by_name), key=ui_key('panels', 'selected'))
     p = by_name[selected_name]
+    st.button('Usuń ten zestaw', on_click=remove_selected_panel, args=(selected_name,),
+              key=ui_key('panels', 'remove'),
+              help='Usuwa z siatki wybrane pasma oraz ich dwa panele DOS. Możesz cofnąć ostatnie usunięcie.')
     scope = selected_name + ':panel'
     a, b = st.columns([1, 3])
     with a:
@@ -1296,6 +1375,7 @@ def main():
     st.title('Band Structure Plotter + DOS')
     st.caption('Pasma, DOS noSOC i DOS SOC — trzy wyrównane panele dla każdego materiału.')
     token = project_controls(doc)
+    panel_removal_notice(doc)
     upload_controls(doc)
     if not doc['base_files']:
         st.info('Wczytaj plik pasm podstawowych albo zapisany projekt. Następnie dodaj i przypisz pliki DOS.')
