@@ -1,69 +1,243 @@
+# -*- coding: utf-8 -*-
+# Band Structure Plotter + DOS v4
+# Uruchom: python -m streamlit run app.py
+# Wymaga dotychczasowych bibliotek: streamlit>=1.32, matplotlib>=3.8, numpy>=1.26.
+# Pasma: x E, puste linie oddzielają pasma. DOS: jawnie wybrane kolumny E i DOS.
+
+"""Pure parsers and label helpers for the band structure / DOS application."""
+
 import base64
-import io
-import json
-import math
+import binascii
+import csv
 import re
-from pathlib import Path
-from urllib import error, request
 
-import matplotlib as mpl
-import matplotlib.pyplot as plt
 import numpy as np
-import streamlit as st
-from matplotlib.lines import Line2D
 
-st.set_page_config(page_title='Band Structure Plotter', layout='wide')
-PROJECT_VERSION = 3
+
+def _read_utf8(data):
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError('Dane pliku muszą mieć postać bajtów.')
+    try:
+        return bytes(data).decode('utf-8-sig')
+    except UnicodeDecodeError as exc:
+        raise ValueError('Nie można odczytać tekstu UTF-8. Zapisz plik jako tekst UTF-8.') from exc
+
+
+def _guess_delimiter(line):
+    if ';' in line:
+        return ';'
+    if ',' in line:
+        return ','
+    return None
+
+
+def _table_tokens(line, delimiter=None):
+    if delimiter:
+        try:
+            return [part.strip() for part in next(csv.reader([line], delimiter=delimiter, strict=True))]
+        except csv.Error as exc:
+            raise ValueError('Niepoprawny zapis tabeli CSV.') from exc
+    return line.split()
+
+
+def _numeric_token(token):
+    return float(token.replace('D', 'E').replace('d', 'e'))
+
+
+def _starts_like_number(token):
+    return bool(re.match(r'^[+-]?(?:\d|\.\d|nan\b|inf(?:inity)?\b)', token, flags=re.IGNORECASE))
+
+
+def _parse_numeric_table(data, *, keep_blocks):
+    """Read text conservatively: headers before data, strict numeric rows after it.
+
+    Commas are column separators, not decimal separators. Blank rows delimit
+    GNU bands; they are ignored in a DOS table. Comments do not split bands.
+    """
+    text = _read_utf8(data)
+    rows = []
+    blocks = []
+    current = []
+    headers = []
+    delimiter = None
+    width = None
+    started = False
+    for line_number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            if keep_blocks and current:
+                blocks.append(current)
+                current = []
+            continue
+        if line.startswith(('#', '!', '@')):
+            if not started and not line.startswith('@'):
+                headers.append(line[1:].strip())
+            continue
+        # A comment after whitespace is allowed; a broken numeric token is not.
+        line = re.split(r'\s+[#!@]', line, maxsplit=1)[0].strip()
+        candidate_delimiter = delimiter if started else _guess_delimiter(line)
+        tokens = _table_tokens(line, candidate_delimiter)
+        if not tokens:
+            continue
+        try:
+            values = [_numeric_token(token) for token in tokens]
+        except ValueError as exc:
+            if not started and not any(_starts_like_number(token) for token in tokens):
+                headers.append(line)
+                continue
+            raise ValueError(
+                f'Linia {line_number}: oczekiwano samych liczb. '
+                'Użyj kropki dziesiętnej; przecinek rozdziela kolumny.'
+            ) from exc
+        if len(values) < 2:
+            raise ValueError(f'Linia {line_number}: wymagane są co najmniej dwie kolumny liczb.')
+        if not np.all(np.isfinite(values)):
+            raise ValueError(f'Linia {line_number}: wartości NaN i nieskończone nie są obsługiwane.')
+        if width is None:
+            width = len(values)
+            delimiter = candidate_delimiter
+        elif len(values) != width:
+            raise ValueError(
+                f'Linia {line_number}: ma {len(values)} kolumn, a poprzednie wiersze mają {width}.'
+            )
+        started = True
+        rows.append(values)
+        if keep_blocks:
+            current.append(values[:2])
+    if current:
+        blocks.append(current)
+    if not rows:
+        raise ValueError('Nie znaleziono tabeli zawierającej co najmniej dwie kolumny liczb.')
+    return rows, blocks, headers, delimiter
 
 
 def parse_gnu_bytes(data: bytes):
-    """Parse GNU-style band file: x y pairs; blank lines separate bands."""
-    text = data.decode('utf-8', errors='replace')
-    bands, current = [], []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            if current:
-                bands.append(np.asarray(current, dtype=float))
-                current = []
-            continue
-        if line.startswith('#'):
-            continue
-        parts = line.replace(',', '.').split()
-        if len(parts) < 2:
-            continue
-        try:
-            current.append((float(parts[0]), float(parts[1])))
-        except ValueError:
-            continue
-    if current:
-        bands.append(np.asarray(current, dtype=float))
-    if not bands:
-        raise ValueError('Nie znaleziono par liczbowych x y.')
-    return bands
+    """Return GNU bands as float arrays [k, E]; blank rows separate bands.
+
+    Like the earlier app, the first two columns are used. Any extra columns
+    must still be numeric and consistent; they are not interpreted as bands.
+    """
+    _, blocks, _, _ = _parse_numeric_table(data, keep_blocks=True)
+    return [np.asarray(block, dtype=float) for block in blocks]
 
 
-def parse_csv_floats(text):
-    return [float(x.strip()) for x in text.split(',') if x.strip()]
+def _column_names(headers, width, delimiter):
+    for raw_header in reversed(headers):
+        header = re.sub(r'^(?:columns?|kolumny)\s*:\s*', '', raw_header, flags=re.IGNORECASE)
+        fields = _table_tokens(header, delimiter)
+        if len(fields) != width or not all(fields):
+            continue
+        # Do not mistake metadata such as "EFermi = 0.12" for column names.
+        has_number = False
+        for field in fields:
+            try:
+                _numeric_token(field)
+                has_number = True
+            except ValueError:
+                pass
+        if has_number or any(field in ('=', ':') for field in fields):
+            continue
+        return [
+            field if fields.count(field) == 1 else f'{field} [kolumna {index + 1}]'
+            for index, field in enumerate(fields)
+        ], True
+    return [f'Kolumna {index + 1}' for index in range(width)], False
+
+
+def parse_dos_bytes(data: bytes):
+    """Read a numeric DOS/PDOS table without guessing its physical columns.
+
+    This function does not reorder points, shift energies, infer a Fermi
+    level, sum spin channels, normalize a DOS, or use an integrated column.
+    Those choices are explicit in the app. Raw DOSCAR containers are not
+    interpreted; export a plain energy/DOS table first.
+    """
+    rows, _, headers, delimiter = _parse_numeric_table(data, keep_blocks=False)
+    if len(rows) < 2:
+        raise ValueError('Plik DOS musi zawierać co najmniej dwa wiersze danych.')
+    matrix = np.asarray(rows, dtype=float)
+    names, recognized = _column_names(headers, matrix.shape[1], delimiter)
+    warnings = []
+    if headers and not recognized:
+        warnings.append(
+            'Nagłówek nie określa jednoznacznie nazw wszystkich kolumn. '
+            'Wybierz kolumnę energii i właściwe kolumny DOS według formatu pliku.'
+        )
+    return {'data': matrix, 'column_names': names, 'warnings': warnings}
+
+
+_PLAIN_LABEL_PATTERN = re.compile(r'\bGamma\b|Γ|_\{([^{}]+)\}|_([0-9]+|[A-Za-z]+)')
+_MATH_SEGMENT_PATTERN = re.compile(r'(\$(?:\\.|[^$])*\$)')
 
 
 def mathtext_label(text):
-    """Support Γ and simple subscripts such as WSe_2 or WSe_{17}Al."""
+    """Format Γ and plain subscripts once, preserving existing $MathText$."""
     text = str(text).strip()
-    text = text.replace('Gamma', 'Γ')
-    if '$' in text:  # user supplied MathText/LaTeX explicitly
-        return text
-    text = text.replace('Γ', r'$\Gamma$')
-    # Convert _2 and _{17} to Matplotlib MathText while keeping normal text outside math mode.
-    text = re.sub(r'_\{([^{}]+)\}', lambda m: r'$_{' + m.group(1) + r'}$', text)
-    text = re.sub(r'_([A-Za-z0-9.+-]+)', lambda m: r'$_{' + m.group(1) + r'}$', text)
-    return text
+
+    def replace(match):
+        if match.group(0) in ('Gamma', 'Γ'):
+            return r'$\Gamma$'
+        return '$_{' + (match.group(1) or match.group(2)) + '}$'
+
+    parts = _MATH_SEGMENT_PATTERN.split(text)
+    return ''.join(
+        part if index % 2 else _PLAIN_LABEL_PATTERN.sub(replace, part)
+        for index, part in enumerate(parts)
+    )
+
+
+def encode_sources(sources):
+    if not isinstance(sources, dict):
+        raise ValueError('Lista plików projektu musi być słownikiem.')
+    encoded = {}
+    for name, raw in sources.items():
+        if not isinstance(name, str) or not isinstance(raw, (bytes, bytearray)):
+            raise ValueError('Nieprawidłowa nazwa lub zawartość pliku w projekcie.')
+        encoded[name] = base64.b64encode(raw).decode('ascii')
+    return encoded
+
+
+def decode_sources(encoded):
+    if encoded is None:
+        return {}
+    if not isinstance(encoded, dict):
+        raise ValueError('Lista zapisanych plików projektu musi być słownikiem.')
+    decoded = {}
+    for name, value in encoded.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise ValueError('Nieprawidłowy zapis nazwy lub danych pliku w projekcie.')
+        try:
+            decoded[name] = base64.b64decode(value.encode('ascii'), validate=True)
+        except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+            raise ValueError(f'Plik „{name}” ma niepoprawne kodowanie Base64 w projekcie.') from exc
+    return decoded
+
+
+import copy
+import gzip
+import hashlib
+import io
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib import error, parse, request
+
+import streamlit as st
+
+PROJECT_VERSION = 4
+PROJECT_FILENAME = 'bandplot_project.json'
+SOURCE_KEYS = ('base_files', 'soc_files', 'dos_base_files', 'dos_soc_files')
+LINE_STYLES = {'ciągła': '-', 'przerywana': '--', 'kropkowana': ':', 'kreska-kropka': '-.'}
+FONTS = ['DejaVu Sans', 'DejaVu Serif', 'STIXGeneral', 'sans-serif', 'serif']
+LEGEND_LOCS = ['best', 'upper right', 'upper left', 'lower left', 'lower right', 'lower center', 'upper center']
+MAX_PROJECT_BYTES = 200 * 1024 * 1024
+FOOTER = 'Uwaga: Zapisując nowy projekt nadaj mu nową nazwę w zakładce " Projekt: zapisz / wczytaj ustawienia i dane" u góry strony.'
 
 
 def default_global_config():
     return {
-        'ncols': 4, 'share_y': True, 'normalize_x': True,
-        'ylabel': r'E - E_F (eV)', 'xlabel': '', 'ymin': -2.0, 'ymax': 3.0,
+        'ncols': 1, 'share_y': True, 'normalize_x': True,
+        'ylabel': 'E - E_ref (eV)', 'xlabel': '', 'ymin': -2.0, 'ymax': 3.0,
         'k_labels_raw': 'Γ,M,K,Γ', 'k_positions_raw': '0,0.366,0.577,1',
         'font_family': 'DejaVu Sans', 'suptitle': '', 'suptitle_size': 14,
         'title_size': 12, 'label_size': 11, 'tick_size': 10,
@@ -72,579 +246,1084 @@ def default_global_config():
         'zero_width': 0.8, 'zero_style_name': 'przerywana',
         'show_gap_band': False, 'gap_low': 0.0, 'gap_high': 1.0,
         'gap_color': '#E6E6E6', 'gap_alpha': 0.45,
-        'fig_w': 12.0, 'fig_h': 8.0, 'dpi': 300,
-        'wspace': 0.18, 'hspace': 0.28, 'margin_left': 0.08,
-        'margin_right': 0.98, 'margin_bottom': 0.08, 'margin_top': 0.94,
+        'fig_w': 12.0, 'fig_h': 5.0, 'dpi': 300,
+        'wspace': 0.25, 'hspace': 0.32, 'margin_left': 0.08,
+        'margin_right': 0.98, 'margin_bottom': 0.14, 'margin_top': 0.90,
         'title_pad': 8, 'spine_width': 0.9, 'grid_y': False,
-        'tick_direction': 'out', 'legend': True, 'legend_loc': 'lower center',
-        'legend_fontsize': 10,
+        'tick_direction': 'out', 'legend': True, 'legend_loc': 'best',
+        'legend_fontsize': 9, 'show_dos': True,
+        'band_width_ratio': 3.0, 'dos_width_ratio': 1.2, 'inner_wspace': 0.16,
+        'dos_xlabel': 'DOS (states/eV)', 'dos_auto_xlim': True,
+        'dos_common_xlim': True, 'dos_xmin': 0.0, 'dos_xmax': 10.0,
+        'dos_legend': True, 'dos_fill': False, 'dos_fill_alpha': 0.10,
     }
 
 
 def default_panel_config(name, order):
     return {
-        'base_name': name,
-        'soc_name': '',
-        'order': order,
-        'title': Path(name).stem,
-        'energy_ref_base': 0.0,
-        'energy_ref_soc': 0.0,
-        'base_color': '#000000',
-        'base_line_width': 0.8,
-        'base_alpha': 1.0,
-        'base_style': '-',
-        'base_label': 'noSOC',
-        'soc_color': '#D62728',
-        'soc_line_width': 0.8,
-        'soc_alpha': 1.0,
-        'soc_style': '--',
-        'soc_label': 'SOC',
+        'base_name': name, 'soc_name': '', 'order': order, 'title': Path(name).stem,
+        'energy_ref_base': 0.0, 'energy_ref_soc': 0.0,
+        'base_color': '#000000', 'base_line_width': 0.8,
+        'base_alpha': 1.0, 'base_style': '-', 'base_label': 'noSOC',
+        'soc_color': '#D62728', 'soc_line_width': 0.8,
+        'soc_alpha': 1.0, 'soc_style': '--', 'soc_label': 'SOC',
+        'dos_base_title': 'DOS noSOC', 'dos_soc_title': 'DOS SOC',
+        'dos_base': [], 'dos_soc': [],
     }
 
 
-def encode_sources(sources):
-    return {name: base64.b64encode(data).decode('ascii') for name, data in sources.items()}
+def default_dos_config(name):
+    return {'file': name, 'energy_column': 0, 'density_columns': [1],
+            'reference_mode': 'bands', 'energy_ref': 0.0, 'factor': 1.0, 'curves': {}}
 
 
-def decode_sources(encoded):
-    out = {}
-    for name, data in (encoded or {}).items():
-        out[name] = base64.b64decode(data.encode('ascii'))
-    return out
+def default_curve_config(name, column, channel, ordinal=0):
+    palette = ['#000000' if channel == 'base' else '#D62728',
+               '#377EB8', '#4DAF4A', '#984EA3', '#FF7F00', '#A65628']
+    return {'label': f'{Path(name).stem} · {column + 1}',
+            'color': palette[ordinal % len(palette)], 'line_width': 0.8,
+            'line_style': '-' if channel == 'base' else '--', 'alpha': 1.0}
 
 
-def make_project(config, panels, base_sources, soc_sources):
+def new_document():
+    return {'name': 'Mój projekt pasmowy', 'global': default_global_config(),
+            'panels': [], **{key: {} for key in SOURCE_KEYS}}
+
+
+def make_project(config, panels, base_sources, soc_sources,
+                 dos_base_sources=None, dos_soc_sources=None, name='Mój projekt pasmowy'):
     return {
-        'version': PROJECT_VERSION,
-        'global': config,
-        'panels': panels,
-        'base_files': encode_sources(base_sources),
-        'soc_files': encode_sources(soc_sources),
+        'version': PROJECT_VERSION, 'name': name,
+        'global': copy.deepcopy(config), 'panels': copy.deepcopy(panels),
+        'base_files': encode_sources(base_sources), 'soc_files': encode_sources(soc_sources),
+        'dos_base_files': encode_sources(dos_base_sources or {}),
+        'dos_soc_files': encode_sources(dos_soc_sources or {}),
     }
+
+
+def project_from_document(doc):
+    return make_project(doc['global'], doc['panels'],
+                        *(doc[key] for key in SOURCE_KEYS), name=doc['name'])
+
+
+def _validate_defaults(values, defaults, context):
+    """Reject wrong types before constructing widgets; allow legacy extra fields."""
+    if not isinstance(values, dict):
+        raise ValueError(f'{context}: niepoprawne ustawienia.')
+    result = copy.deepcopy(defaults)
+    for key, value in values.items():
+        if key not in defaults:
+            continue
+        expected = defaults[key]
+        if isinstance(expected, bool):
+            valid = isinstance(value, bool)
+        elif isinstance(expected, (float, int)):
+            valid = isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value)
+        else:
+            valid = isinstance(value, type(expected))
+        if not valid:
+            raise ValueError(f'{context}: niepoprawne pole „{key}”.')
+        result[key] = value
+    return result
+
+
+def read_project_json(raw):
+    """Read both legacy plain JSON and the compressed cloud transport envelope."""
+    if isinstance(raw, bytes):
+        raw = raw.decode('utf-8-sig')
+    try:
+        value = json.loads(raw)
+        if isinstance(value, dict) and value.get('_encoding') == 'bandplot-gzip-base64-v1':
+            compressed = base64.b64decode(value['data'], validate=True)
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+                unpacked = stream.read(MAX_PROJECT_BYTES + 1)
+            if len(unpacked) > MAX_PROJECT_BYTES:
+                raise ValueError('Projekt jest zbyt duży do rozpakowania w tej aplikacji.')
+            if hashlib.sha256(unpacked).hexdigest() != value.get('sha256'):
+                raise ValueError('Suma kontrolna projektu nie zgadza się. Pobierz go ponownie.')
+            value = json.loads(unpacked.decode('utf-8-sig'))
+        return value
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'Niepoprawny JSON projektu: linia {exc.lineno}, kolumna {exc.colno}.') from exc
+
+
+def serialize_project(project, for_gist=False):
+    raw = json.dumps(project, ensure_ascii=False, allow_nan=False, indent=2).encode('utf-8')
+    if for_gist and len(raw) > 700_000:
+        # Preserve numeric files exactly while keeping large Gists readable via raw_url.
+        raw = json.dumps({'_encoding': 'bandplot-gzip-base64-v1',
+                          'sha256': hashlib.sha256(raw).hexdigest(),
+                          'data': base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii')},
+                         ensure_ascii=False).encode('utf-8')
+    if for_gist and len(raw) > 9_000_000:
+        raise ValueError('Projekt jest zbyt duży dla odczytu Gist przez raw_url. Zapisz kopię JSON lub podziel projekt.')
+    return raw
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def cached_bands(raw):
+    return parse_gnu_bytes(raw)
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def cached_dos(raw):
+    return parse_dos_bytes(raw)
 
 
 def load_project_dict(project):
-    if not isinstance(project, dict):
-        raise ValueError('Nieprawidłowy plik projektu.')
-    st.session_state['loaded_project'] = project
-    st.session_state['project_base_sources'] = decode_sources(project.get('base_files', {}))
-    st.session_state['project_soc_sources'] = decode_sources(project.get('soc_files', {}))
-    # Clear panel widget state so the newly loaded project becomes authoritative.
-    for key in list(st.session_state.keys()):
-        if key.startswith('p_'):
-            del st.session_state[key]
+    """Validate complete project before replacing any Streamlit session state."""
+    if not isinstance(project, dict) or not isinstance(project.get('panels'), list):
+        raise ValueError('To nie jest projekt Band Structure Plotter.')
+    version = project.get('version', 2)
+    if version not in (2, 3, 4):
+        raise ValueError(f'Nieobsługiwana wersja projektu: {version}.')
+    doc = new_document()
+    doc['name'] = str(project.get('name', 'Mój projekt pasmowy'))
+    doc['global'] = _validate_defaults(project.get('global', {}), default_global_config(), 'Ustawienia globalne')
+    if version < 4 and 'show_dos' not in project.get('global', {}):
+        doc['global']['show_dos'] = False
+    for key in SOURCE_KEYS:
+        doc[key] = decode_sources(project.get(key, {}))
+        reader = cached_bands if key in ('base_files', 'soc_files') else cached_dos
+        for name, raw in doc[key].items():
+            try:
+                reader(raw)
+            except ValueError as exc:
+                raise ValueError(f'{name}: {exc}') from exc
+    if not doc['base_files']:
+        raise ValueError('Projekt nie zawiera plików z pasmami podstawowymi.')
+    for index, saved in enumerate(project['panels']):
+        if not isinstance(saved, dict) or saved.get('base_name') not in doc['base_files']:
+            raise ValueError('Panel odwołuje się do brakującego pliku pasm podstawowych.')
+        p = _validate_defaults(saved, default_panel_config(saved['base_name'], index + 1), 'Panel')
+        if p['soc_name'] and p['soc_name'] not in doc['soc_files']:
+            raise ValueError(f'Brak pliku SOC: {p["soc_name"]}.')
+        for channel in ('base', 'soc'):
+            for cfg in p['dos_' + channel]:
+                if not isinstance(cfg, dict) or cfg.get('file') not in doc['dos_' + channel + '_files']:
+                    raise ValueError('Ustawienia DOS odwołują się do brakującego pliku.')
+                matrix = cached_dos(doc['dos_' + channel + '_files'][cfg['file']])['data']
+                _ = build_dos_curves([cfg], {cfg['file']: {'data': matrix}},
+                                     p['energy_ref_' + channel], channel)
+        doc['panels'].append(p)
+    names = [p['base_name'] for p in doc['panels']]
+    if len(names) != len(set(names)):
+        raise ValueError('Projekt zawiera zduplikowane panele tego samego pliku.')
+    # Data files saved by older versions might not have a panel yet.
+    for name in doc['base_files']:
+        if name not in names:
+            doc['panels'].append(default_panel_config(name, len(doc['panels']) + 1))
+    derived_settings(doc['global'])
+    return doc
+
+
+def derived_settings(config):
+    s = copy.deepcopy(config)
+    try:
+        s['k_positions'] = [float(x.strip()) for x in s['k_positions_raw'].split(',') if x.strip()]
+    except ValueError as exc:
+        raise ValueError('Pozycje k: wpisz liczby oddzielone przecinkami, np. 0,0.366,0.577,1.') from exc
+    s['k_labels'] = [x.strip() for x in s['k_labels_raw'].split(',') if x.strip()]
+    if len(s['k_positions']) != len(s['k_labels']):
+        raise ValueError('Liczba pozycji k musi odpowiadać liczbie etykiet punktów k.')
+    if not np.all(np.isfinite(s['k_positions'])):
+        raise ValueError('Pozycje k muszą być skończonymi liczbami.')
+    if s['ymin'] >= s['ymax']:
+        raise ValueError('Y min musi być mniejsze od Y max.')
+    if s['show_dos'] and not s['dos_auto_xlim'] and s['dos_xmin'] >= s['dos_xmax']:
+        raise ValueError('DOS min musi być mniejsze od DOS max.')
+    if not (0 <= s['margin_left'] < s['margin_right'] <= 1 and
+            0 <= s['margin_bottom'] < s['margin_top'] <= 1):
+        raise ValueError('Marginesy figury mają nieprawidłową kolejność.')
+    if s['fig_w'] <= 0 or s['fig_h'] <= 0 or s['band_width_ratio'] <= 0 or s['dos_width_ratio'] <= 0:
+        raise ValueError('Rozmiary figury i proporcje paneli muszą być dodatnie.')
+    if s['zero_style_name'] not in LINE_STYLES:
+        raise ValueError('Nieprawidłowy styl linii E=0.')
+    s['zero_style'] = LINE_STYLES[s['zero_style_name']]
+    return s
+
+
+def build_dos_curves(configs, tables, band_reference, channel):
+    """Apply Eref exactly once. Density is only multiplied by the chosen factor."""
+    result = []
+    for saved in configs:
+        cfg = default_dos_config(saved.get('file', ''))
+        cfg.update(saved)
+        if cfg['file'] not in tables:
+            raise ValueError(f'Brak pliku DOS: {cfg["file"]}.')
+        matrix = tables[cfg['file']]['data']
+        e_col = cfg['energy_column']
+        columns = cfg['density_columns']
+        if (not isinstance(e_col, int) or not isinstance(columns, list) or
+            any(not isinstance(c, int) or c < 0 or c >= matrix.shape[1] for c in [e_col] + columns)):
+            raise ValueError(f'{cfg["file"]}: nieprawidłowe numery kolumn DOS.')
+        if e_col in columns:
+            raise ValueError('Kolumna energii nie może jednocześnie być kolumną DOS.')
+        if cfg['reference_mode'] not in ('bands', 'manual'):
+            raise ValueError('Nieprawidłowy sposób odniesienia energii DOS.')
+        reference = float(band_reference if cfg['reference_mode'] == 'bands' else cfg['energy_ref'])
+        factor = float(cfg['factor'])
+        if not np.isfinite([reference, factor]).all():
+            raise ValueError('Energia odniesienia i mnożnik DOS muszą być skończone.')
+        energy = matrix[:, e_col] - reference
+        order = np.argsort(energy, kind='stable')
+        for column in columns:
+            style = default_curve_config(cfg['file'], column, channel, len(result))
+            style.update(cfg.get('curves', {}).get(str(column), {}))
+            if (not mpl.colors.is_color_like(style['color']) or style['line_style'] not in LINE_STYLES.values() or
+                not 0 <= float(style['alpha']) <= 1 or float(style['line_width']) <= 0):
+                raise ValueError('Nieprawidłowy styl krzywej DOS.')
+            result.append({**style, 'energy': energy[order],
+                           'density': (matrix[:, column] * factor)[order]})
+    return result
+
+
+def make_panel_records(doc):
+    base = {name: cached_bands(raw) for name, raw in doc['base_files'].items()}
+    soc = {name: cached_bands(raw) for name, raw in doc['soc_files'].items()}
+    dos = {channel: {name: cached_dos(raw) for name, raw in doc['dos_' + channel + '_files'].items()}
+           for channel in ('base', 'soc')}
+    records = []
+    for p in sorted(doc['panels'], key=lambda x: x['order']):
+        records.append({'config': p, 'base_bands': base[p['base_name']],
+                        'soc_bands': soc.get(p['soc_name']),
+                        **{'dos_' + ch: build_dos_curves(p['dos_' + ch], dos[ch], p['energy_ref_' + ch], ch)
+                           for ch in ('base', 'soc')}})
+    return records
+
+
+class _SafeGitHubRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = parse.urlparse(newurl)
+        if target.scheme != 'https' or target.hostname not in ('api.github.com', 'gist.githubusercontent.com'):
+            raise ValueError('GitHub przekierował pobieranie poza dozwolony serwer.')
+        result = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if result is not None and target.hostname != parse.urlparse(req.full_url).hostname:
+            result.remove_header('Authorization')
+        return result
+
+
+def github_request(method, url, token='', payload=None):
+    target = parse.urlparse(url)
+    if target.scheme != 'https' or target.hostname not in ('api.github.com', 'gist.githubusercontent.com') or target.username:
+        raise ValueError('Nieprawidłowy adres GitHub.')
+    headers = {'User-Agent': 'BandStructurePlotter', 'Accept': 'application/vnd.github+json'}
+    if token:
+        headers['Authorization'] = f'Bearer {token.strip()}'
+    if payload is not None:
+        headers['Content-Type'] = 'application/json; charset=utf-8'
+    body = None if payload is None else json.dumps(payload).encode('utf-8')
+    req = request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with request.build_opener(_SafeGitHubRedirect()).open(req, timeout=30) as resp:
+            raw = resp.read(MAX_PROJECT_BYTES + 1)
+            if len(raw) > MAX_PROJECT_BYTES:
+                raise ValueError('Pobierany projekt przekracza obsługiwany rozmiar.')
+            return raw.decode('utf-8-sig')
+    except error.HTTPError as exc:
+        detail = {401: 'Sprawdź token GitHub.', 403: 'Sprawdź uprawnienie gist i limit zapytań.',
+                  404: 'Gist nie istnieje lub token nie ma do niego dostępu.',
+                  422: 'GitHub nie przyjął projektu; sprawdź nazwę i rozmiar pliku.'}.get(exc.code, 'Spróbuj ponownie.')
+        raise RuntimeError(f'GitHub: HTTP {exc.code}. {detail}') from exc
+    except (error.URLError, TimeoutError) as exc:
+        raise RuntimeError('Nie udało się połączyć z GitHub. Spróbuj ponownie.') from exc
 
 
 def gist_api(method, url, token, payload=None):
-    headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'BandStructurePlotter'}
-    if token:
-        headers['Authorization'] = f'Bearer {token.strip()}'
-    data = None if payload is None else json.dumps(payload).encode('utf-8')
-    req = request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode('utf-8'))
-    except error.HTTPError as exc:
-        msg = exc.read().decode('utf-8', errors='replace')
-        raise RuntimeError(f'GitHub API: HTTP {exc.code}: {msg[:500]}') from exc
-    except error.URLError as exc:
-        raise RuntimeError(f'Nie można połączyć się z GitHub: {exc.reason}') from exc
+    return json.loads(github_request(method, url, token, payload))
 
 
-def fetch_text(url, token=''):
-    """Pobierz pełną zawartość tekstową, np. z raw_url Gista."""
-    headers = {'User-Agent': 'BandStructurePlotter'}
-    if token:
-        headers['Authorization'] = f'Bearer {token.strip()}'
-    req = request.Request(url, headers=headers, method='GET')
-    try:
-        with request.urlopen(req, timeout=30) as resp:
-            return resp.read().decode('utf-8')
-    except error.HTTPError as exc:
-        msg = exc.read().decode('utf-8', errors='replace')
-        raise RuntimeError(f'GitHub raw: HTTP {exc.code}: {msg[:500]}') from exc
-    except error.URLError as exc:
-        raise RuntimeError(f'Nie można pobrać pełnej zawartości Gista: {exc.reason}') from exc
+def clean_gist_id(value):
+    value = value.strip().rstrip('/')
+    if value.startswith('https://gist.github.com/'):
+        value = parse.urlparse(value).path.rsplit('/', 1)[-1]
+    if not re.fullmatch(r'[0-9a-fA-F]{5,64}', value):
+        raise ValueError('Wpisz poprawne ID Gista lub jego adres gist.github.com.')
+    return value
 
 
 def load_project_from_gist(gist_id, token):
-    """Wczytaj projekt z Gista, także gdy GitHub ucina pole `content`."""
+    gist_id = clean_gist_id(gist_id)
     data = gist_api('GET', f'https://api.github.com/gists/{gist_id}', token)
-    files = data.get('files', {})
-    file_info = files.get('bandplot_project.json')
-    if not file_info:
-        raise ValueError('Gist nie zawiera pliku bandplot_project.json')
-
-    content = file_info.get('content')
-    is_truncated = bool(file_info.get('truncated'))
-    raw_url = file_info.get('raw_url')
-
-    if is_truncated or not content:
+    info = data.get('files', {}).get(PROJECT_FILENAME)
+    if not info:
+        raise ValueError(f'Gist nie zawiera pliku {PROJECT_FILENAME}.')
+    content = info.get('content')
+    raw_url = info.get('raw_url')
+    fetched_raw = False
+    if info.get('truncated') or not content:
         if not raw_url:
-            raise ValueError('GitHub zwrócił uciętą zawartość Gista bez raw_url.')
-        content = fetch_text(raw_url, token)
-
+            raise ValueError('GitHub zwrócił uciętą zawartość bez raw_url.')
+        content = github_request('GET', raw_url, token)
+        fetched_raw = True
     try:
-        project = json.loads(content)
-    except json.JSONDecodeError as exc:
-        # Dodatkowa próba przez raw_url. Pomaga również dla niektórych
-        # istniejących Gistów, których pole content zostało ucięte.
-        if raw_url:
-            full_content = fetch_text(raw_url, token)
-            try:
-                project = json.loads(full_content)
-            except json.JSONDecodeError as exc2:
-                raise ValueError(
-                    f'Projekt w Gist nie jest poprawnym JSON-em: linia {exc2.lineno}, kolumna {exc2.colno}. '
-                    'Możliwe, że wcześniejszy zapis został przerwany lub uszkodzony.'
-                ) from exc2
-        else:
-            raise ValueError(
-                f'Projekt w Gist nie jest poprawnym JSON-em: linia {exc.lineno}, kolumna {exc.colno}.'
-            ) from exc
-
+        project = read_project_json(content)
+    except (ValueError, KeyError) as exc:
+        if not raw_url or fetched_raw:
+            raise ValueError('Plik projektu jest niekompletny lub uszkodzony. ' + str(exc)) from exc
+        project = read_project_json(github_request('GET', raw_url, token))
     return project, data
 
 
+def list_gist_projects(token):
+    if not token:
+        raise ValueError('Podaj token GitHub, aby wczytać listę swoich projektów.')
+    projects, page = [], 1
+    while True:
+        batch = gist_api('GET', f'https://api.github.com/gists?per_page=100&page={page}', token)
+        for item in batch:
+            if PROJECT_FILENAME in item.get('files', {}):
+                projects.append({'id': item['id'], 'name': gist_name(item),
+                                 'updated_at': item.get('updated_at', ''), 'url': item.get('html_url', '')})
+        if len(batch) < 100:
+            break
+        page += 1
+    return projects
+
+
+def gist_name(data):
+    desc = data.get('description') or 'Projekt bez nazwy'
+    prefix = 'Band Structure Plotter | '
+    return desc[len(prefix):] if desc.startswith(prefix) else desc
+
+
+def save_gist_project(project, token, target_id=None):
+    if not token:
+        raise ValueError('Podaj token GitHub lub ustaw GITHUB_TOKEN w Streamlit Secrets.')
+    payload = {'description': 'Band Structure Plotter | ' + project['name'],
+               'files': {PROJECT_FILENAME: {'content': serialize_project(project, for_gist=True).decode('utf-8')}}}
+    if target_id is None:
+        payload['public'] = False
+        return gist_api('POST', 'https://api.github.com/gists', token, payload)
+    target_id = clean_gist_id(target_id)
+    return gist_api('PATCH', f'https://api.github.com/gists/{target_id}', token, payload)
+
+
+import math
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.gridspec import GridSpecFromSubplotSpec
+from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
+
+
+def _dos_values_in_window(curves, ymin, ymax):
+    """Values actually visible in an energy window, including line crossings."""
+    values = []
+    for curve in curves:
+        energy = np.asarray(curve['energy'], dtype=float).reshape(-1)
+        density = np.asarray(curve['density'], dtype=float).reshape(-1)
+        if energy.size != density.size:
+            raise ValueError('Liczba energii i wartości DOS musi być jednakowa.')
+        finite = np.isfinite(energy) & np.isfinite(density)
+        inside = finite & (energy >= ymin) & (energy <= ymax)
+        if inside.any():
+            values.append(density[inside])
+        # A segment can cross the entire window without a sampled point inside.
+        if energy.size > 1:
+            e0, e1 = energy[:-1], energy[1:]
+            d0, d1 = density[:-1], density[1:]
+            good = finite[:-1] & finite[1:] & (e1 != e0)
+            for boundary in (ymin, ymax):
+                crossing = good & (np.minimum(e0, e1) <= boundary) & (np.maximum(e0, e1) >= boundary)
+                if crossing.any():
+                    weight = (boundary - e0[crossing]) / (e1[crossing] - e0[crossing])
+                    values.append(d0[crossing] + weight * (d1[crossing] - d0[crossing]))
+    return np.concatenate(values) if values else np.empty(0, dtype=float)
+
+
+def _automatic_dos_xlim(curves, ymin, ymax):
+    """A DOS scale that contains zero and preserves signed spin components."""
+    values = _dos_values_in_window(curves, ymin, ymax)
+    if not values.size:
+        return 0.0, 1.0
+    lo = min(0.0, float(values.min()))
+    hi = max(0.0, float(values.max()))
+    span = hi - lo
+    if span <= np.finfo(float).eps:
+        return 0.0, 1.0
+    pad = 0.07 * span
+    return (lo - pad if lo < 0 else 0.0, hi + pad if hi > 0 else 0.0)
+
+
 def make_figure(panel_records, settings):
-    n = len(panel_records)
-    ncols = max(1, min(settings['ncols'], n))
-    nrows = math.ceil(n / ncols)
-    fig, axes = plt.subplots(
-        nrows, ncols, figsize=(settings['fig_w'], settings['fig_h']),
-        sharex=False, sharey=settings['share_y'], squeeze=False,
-    )
-    axes_flat = axes.ravel()
-    for ax in axes_flat[n:]:
-        ax.set_visible(False)
+    """Plot material groups: bands | DOS noSOC | DOS SOC.
 
-    tick_labels = [mathtext_label(x) for x in settings['k_labels']]
-    tick_positions = settings['k_positions']
-
-    for i, panel in enumerate(panel_records):
-        ax = axes_flat[i]
-        base_bands = panel['base_bands']
-        soc_bands = panel.get('soc_bands')
-        p = panel['config']
-
-        x_arrays = [b[:, 0] for b in base_bands]
-        if soc_bands:
-            x_arrays.extend(b[:, 0] for b in soc_bands)
-        all_x = np.concatenate(x_arrays)
-        xmin, xmax = float(np.min(all_x)), float(np.max(all_x))
-        span = xmax - xmin if xmax > xmin else 1.0
-
-        def draw_bands(bands, eref, color, lw, alpha, ls):
-            for band in bands:
-                x = band[:, 0].copy()
-                y = band[:, 1].copy() - eref
-                if settings['normalize_x']:
-                    x = (x - xmin) / span
-                ax.plot(x, y, color=color, lw=lw, alpha=alpha, ls=ls, zorder=2)
-
-        draw_bands(base_bands, p['energy_ref_base'], p['base_color'],
-                   p['base_line_width'], p['base_alpha'], p['base_style'])
-        if soc_bands:
-            draw_bands(soc_bands, p['energy_ref_soc'], p['soc_color'],
-                       p['soc_line_width'], p['soc_alpha'], p['soc_style'])
-
-        if settings['show_k_lines']:
-            for xpos in tick_positions:
-                ax.axvline(xpos, color=settings['kline_color'], lw=settings['kline_width'],
-                           alpha=settings['kline_alpha'], zorder=0)
-        if settings['show_zero']:
-            ax.axhline(0, color=settings['zero_color'], lw=settings['zero_width'],
-                       ls=settings['zero_style'], alpha=0.9, zorder=1)
-        if settings['show_gap_band'] and settings['gap_low'] < settings['gap_high']:
-            ax.axhspan(settings['gap_low'], settings['gap_high'], color=settings['gap_color'],
-                       alpha=settings['gap_alpha'], zorder=-2)
-
-        ax.set_title(mathtext_label(p['title']), fontsize=settings['title_size'], pad=settings['title_pad'])
-        _ = ax.set_ylim(settings['ymin'], settings['ymax'])
-        if settings['normalize_x']:
-            _ = ax.set_xlim(0, 1)
-        else:
-            _ = ax.set_xlim(xmin, xmax)
-
-        if tick_positions and len(tick_positions) == len(tick_labels):
-            _ = ax.set_xticks(tick_positions)
-            _ = ax.set_xticklabels(tick_labels, fontsize=settings['tick_size'])
-        ax.tick_params(axis='y', labelsize=settings['tick_size'], direction=settings['tick_direction'])
-        ax.tick_params(axis='x', direction=settings['tick_direction'])
-        for spine in ax.spines.values():
-            spine.set_linewidth(settings['spine_width'])
-        if settings['grid_y']:
-            ax.grid(axis='y', alpha=0.18, lw=0.6)
-
-        row, col = divmod(i, ncols)
-        if (not settings['share_y']) or col == 0:
-            ax.set_ylabel(mathtext_label(settings['ylabel']), fontsize=settings['label_size'])
-        if settings['xlabel'] and row == nrows - 1:
-            ax.set_xlabel(mathtext_label(settings['xlabel']), fontsize=settings['label_size'])
-
-        if settings['legend'] and soc_bands:
-            handles = [
-                Line2D([0], [0], color=p['base_color'], lw=p['base_line_width'], ls=p['base_style'], label=p['base_label']),
-                Line2D([0], [0], color=p['soc_color'], lw=p['soc_line_width'], ls=p['soc_style'], label=p['soc_label']),
-            ]
-            ax.legend(handles=handles, loc=settings['legend_loc'], fontsize=settings['legend_fontsize'], frameon=True)
-
-    if settings['suptitle']:
-        fig.suptitle(mathtext_label(settings['suptitle']), fontsize=settings['suptitle_size'], y=0.995)
-    fig.subplots_adjust(
-        left=settings['margin_left'], right=settings['margin_right'],
-        bottom=settings['margin_bottom'], top=settings['margin_top'],
-        wspace=settings['wspace'], hspace=settings['hspace'],
-    )
-    return fig
-
-
-st.title('Band Structure Plotter')
-st.caption('Wykresy struktur pasmowych z obsługą siatki paneli, SOC, MathText/indeksów dolnych oraz zapisu projektu.')
-
-# ---- Project load/save ----------------------------------------------------
-loaded_project = st.session_state.get('loaded_project', {})
-project_global = default_global_config()
-project_global.update(loaded_project.get('global', {}))
-project_panels_saved = loaded_project.get('panels', [])
-
-with st.expander('💾 Projekt: zapisz / wczytaj ustawienia i dane', expanded=False):
-    st.write('Projekt JSON może zawierać również wczytane pliki pasm, więc po jego odtworzeniu nie trzeba ponownie wybierać danych.')
-    project_upload = st.file_uploader('Wczytaj projekt .json', type=['json'], key='project_json_upload')
-    if st.button('Wczytaj projekt z pliku', disabled=project_upload is None):
+    A group is one item in ``panel_records``. DOS curves are dictionaries with
+    energy, density, label, color, line_width, line_style and alpha. Their
+    energies must already include the selected reference subtraction; this
+    function never shifts DOS a second time. ``mathtext_label`` is supplied by
+    the host application. The returned Figure is owned by the caller.
+    """
+    if not panel_records:
+        raise ValueError('Dodaj co najmniej jeden zestaw pasm.')
+    ymin, ymax = float(settings['ymin']), float(settings['ymax'])
+    if not np.isfinite([ymin, ymax]).all() or ymin >= ymax:
+        raise ValueError('Dolna granica energii musi być mniejsza od górnej.')
+    count = len(panel_records)
+    ncols = max(1, min(int(settings.get('ncols', 1)), count))
+    nrows = math.ceil(count / ncols)
+    show_dos = bool(settings.get('show_dos', False))
+    family = settings.get('font_family', 'DejaVu Sans')
+    fontset = 'stix' if family in ('STIXGeneral', 'DejaVu Serif', 'serif') else 'dejavusans'
+    rc = {
+        'font.family': family, 'mathtext.fontset': fontset,
+        'pdf.fonttype': 42, 'ps.fonttype': 42,
+        'axes.unicode_minus': True, 'axes.facecolor': 'white',
+    }
+    with mpl.rc_context(rc):
+        fig = plt.figure(figsize=(float(settings['fig_w']), float(settings['fig_h'])))
         try:
-            project = json.loads(project_upload.getvalue().decode('utf-8'))
-            load_project_dict(project)
-            st.rerun()
-        except Exception as exc:
-            st.error(f'Nie udało się wczytać projektu: {exc}')
+            outer = fig.add_gridspec(
+                nrows, ncols,
+                left=float(settings.get('margin_left', 0.08)),
+                right=float(settings.get('margin_right', 0.98)),
+                bottom=float(settings.get('margin_bottom', 0.08)),
+                top=float(settings.get('margin_top', 0.94)),
+                wspace=float(settings.get('wspace', 0.22)),
+                hspace=float(settings.get('hspace', 0.3)),
+            )
+            first_energy_axis = None
+            tick_positions = list(settings.get('k_positions', []))
+            tick_labels = [mathtext_label(label) for label in settings.get('k_labels', [])]
+            tick_size = float(settings.get('tick_size', 10))
+            title_size = float(settings.get('title_size', 12))
+            label_size = float(settings.get('label_size', 11))
+            label_pad = float(settings.get('title_pad', 8))
+            direction = settings.get('tick_direction', 'out')
 
-    st.markdown('**GitHub Gist (opcjonalnie)**')
-    secret_token = ''
+            for index, record in enumerate(panel_records):
+                row, col = divmod(index, ncols)
+                panel = record['config']
+                share_axis = first_energy_axis if settings.get('share_y', True) else None
+                if show_dos:
+                    inner = GridSpecFromSubplotSpec(
+                        1, 3, subplot_spec=outer[row, col],
+                        width_ratios=[
+                            float(settings.get('band_width_ratio', 3.0)),
+                            float(settings.get('dos_width_ratio', 1.1)),
+                            float(settings.get('dos_width_ratio', 1.1)),
+                        ],
+                        wspace=float(settings.get('inner_wspace', 0.12)),
+                    )
+                    ax = fig.add_subplot(inner[0, 0], sharey=share_axis)
+                    dos_axes = [fig.add_subplot(inner[0, j], sharey=ax) for j in (1, 2)]
+                else:
+                    ax = fig.add_subplot(outer[row, col], sharey=share_axis)
+                    dos_axes = []
+                if first_energy_axis is None:
+                    first_energy_axis = ax
+
+                group_axes = [ax] + dos_axes
+                for energy_ax in group_axes:
+                    _ = energy_ax.set_ylim(ymin, ymax)
+                    energy_ax.tick_params(axis='both', labelsize=tick_size, direction=direction)
+                    for spine in energy_ax.spines.values():
+                        spine.set_linewidth(float(settings.get('spine_width', 0.9)))
+                    if settings.get('grid_y', False):
+                        energy_ax.grid(axis='y', color='#999999', alpha=0.18, linewidth=0.6)
+                    if settings.get('show_gap_band', False):
+                        gap_lo = float(settings.get('gap_low', 0))
+                        gap_hi = float(settings.get('gap_high', 1))
+                        if gap_lo < gap_hi:
+                            _ = energy_ax.axhspan(
+                                gap_lo, gap_hi, color=settings.get('gap_color', '#E6E6E6'),
+                                alpha=float(settings.get('gap_alpha', 0.45)), zorder=0,
+                            )
+                    if settings.get('show_zero', True):
+                        _ = energy_ax.axhline(
+                            0.0, color=settings.get('zero_color', '#222222'),
+                            linewidth=float(settings.get('zero_width', 0.8)),
+                            linestyle=settings.get('zero_style', '--'), alpha=0.9, zorder=1,
+                        )
+
+                if settings.get('show_k_lines', True):
+                    for position in tick_positions:
+                        _ = ax.axvline(
+                            position, color=settings.get('kline_color', '#B0B0B0'),
+                            linewidth=float(settings.get('kline_width', 0.7)),
+                            alpha=float(settings.get('kline_alpha', 0.7)), zorder=1,
+                        )
+
+                raw_x_limits = []
+                legend_handles = []
+                for channel, band_key, default_color, default_style in (
+                    ('base', 'base_bands', '#000000', '-'),
+                    ('soc', 'soc_bands', '#D62728', '--'),
+                ):
+                    bands = record.get(band_key) or []
+                    if not bands:
+                        continue
+                    arrays = [np.asarray(band, dtype=float) for band in bands]
+                    all_x = np.concatenate([band[:, 0] for band in arrays])
+                    valid_x = all_x[np.isfinite(all_x)]
+                    if not valid_x.size:
+                        continue
+                    xlo, xhi = float(valid_x.min()), float(valid_x.max())
+                    raw_x_limits.append((xlo, xhi))
+                    width = float(panel.get(f'{channel}_line_width', 0.8))
+                    color = panel.get(f'{channel}_color', default_color)
+                    style = panel.get(f'{channel}_style', default_style)
+                    alpha = float(panel.get(f'{channel}_alpha', 1.0))
+                    reference = float(panel.get(f'energy_ref_{channel}', 0.0))
+                    for band in arrays:
+                        x_values = band[:, 0]
+                        if settings.get('normalize_x', True):
+                            x_values = (x_values - xlo) / (xhi - xlo) if xhi > xlo else np.zeros_like(x_values)
+                        _ = ax.plot(
+                            x_values, band[:, 1] - reference,
+                            color=color, linewidth=width, linestyle=style,
+                            alpha=alpha, zorder=3 if channel == 'soc' else 2,
+                        )
+                    legend_handles.append(Line2D(
+                        [0], [0], color=color, linewidth=width, linestyle=style,
+                        alpha=alpha, label=mathtext_label(panel.get(f'{channel}_label', 'noSOC' if channel == 'base' else 'SOC')),
+                    ))
+
+                if settings.get('normalize_x', True):
+                    _ = ax.set_xlim(0.0, 1.0)
+                elif raw_x_limits:
+                    xlo = min(limit[0] for limit in raw_x_limits)
+                    xhi = max(limit[1] for limit in raw_x_limits)
+                    _ = ax.set_xlim(xlo, xhi if xhi > xlo else xlo + 1.0)
+                if tick_positions and len(tick_positions) == len(tick_labels):
+                    _ = ax.set_xticks(tick_positions)
+                    _ = ax.set_xticklabels(tick_labels, fontsize=tick_size)
+                _ = ax.set_title(mathtext_label(panel.get('title', '')), fontsize=title_size, pad=label_pad)
+                if not settings.get('share_y', True) or col == 0:
+                    _ = ax.set_ylabel(mathtext_label(settings.get('ylabel', 'Energy (eV)')), fontsize=label_size)
+                else:
+                    ax.tick_params(axis='y', labelleft=False)
+                if settings.get('xlabel') and index + ncols >= count:
+                    _ = ax.set_xlabel(mathtext_label(settings['xlabel']), fontsize=label_size)
+                if settings.get('legend', True) and len(legend_handles) > 1:
+                    _ = ax.legend(
+                        handles=legend_handles, loc=settings.get('legend_loc', 'best'),
+                        fontsize=float(settings.get('legend_fontsize', 10)),
+                        frameon=True, framealpha=0.9,
+                    )
+
+                dos_lists = [record.get('dos_base') or [], record.get('dos_soc') or []]
+                if show_dos:
+                    if not settings.get('dos_auto_xlim', True):
+                        shared_dos_limits = (float(settings.get('dos_xmin', 0)), float(settings.get('dos_xmax', 10)))
+                        if shared_dos_limits[0] >= shared_dos_limits[1]:
+                            raise ValueError('Dolna granica osi DOS musi być mniejsza od górnej.')
+                    elif settings.get('dos_common_xlim', False):
+                        shared_dos_limits = _automatic_dos_xlim(dos_lists[0] + dos_lists[1], ymin, ymax)
+                    else:
+                        shared_dos_limits = None
+                    for dos_ax, curves, channel, title in zip(
+                        dos_axes, dos_lists, ('base', 'soc'),
+                        (panel.get('dos_base_title', 'DOS noSOC'), panel.get('dos_soc_title', 'DOS SOC')),
+                    ):
+                        for curve in curves:
+                            energy = np.asarray(curve['energy'], dtype=float)
+                            density = np.asarray(curve['density'], dtype=float)
+                            color = curve.get('color', '#000000' if channel == 'base' else '#D62728')
+                            alpha = float(curve.get('alpha', 1.0))
+                            _ = dos_ax.plot(
+                                density, energy, color=color,
+                                linewidth=float(curve.get('line_width', 0.8)),
+                                linestyle=curve.get('line_style', '-' if channel == 'base' else '--'),
+                                alpha=alpha, label=mathtext_label(curve.get('label', 'DOS')), zorder=2,
+                            )
+                            if settings.get('dos_fill', False):
+                                _ = dos_ax.fill_betweenx(
+                                    energy, 0.0, density, color=color,
+                                    alpha=float(settings.get('dos_fill_alpha', 0.10)) * alpha, zorder=1,
+                                )
+                        limits = shared_dos_limits or _automatic_dos_xlim(curves, ymin, ymax)
+                        _ = dos_ax.set_xlim(*limits)
+                        dos_ax.tick_params(axis='y', labelleft=False)
+                        # Prune touching outer tick labels at narrow adjacent panels.
+                        dos_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, prune='upper'))
+                        _ = dos_ax.set_xlabel(mathtext_label(settings.get('dos_xlabel', 'DOS (states/eV)')), fontsize=label_size)
+                        _ = dos_ax.set_title(mathtext_label(title), fontsize=title_size, pad=label_pad)
+                        if not curves:
+                            _ = dos_ax.text(
+                                0.5, 0.5, 'Brak danych', ha='center', va='center',
+                                transform=dos_ax.transAxes, fontsize=tick_size, color='#777777', rotation=90,
+                            )
+                        elif settings.get('dos_legend', True):
+                            _ = dos_ax.legend(
+                                loc=settings.get('legend_loc', 'best'),
+                                fontsize=float(settings.get('legend_fontsize', 10)),
+                                frameon=True, framealpha=0.9,
+                            )
+
+            if settings.get('suptitle'):
+                _ = fig.suptitle(
+                    mathtext_label(settings['suptitle']),
+                    fontsize=float(settings.get('suptitle_size', 14)), y=0.995,
+                )
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+import inspect
+
+
+def wide_table(data):
+    # Keep one app.py compatible with both the original and current Streamlit.
+    width = inspect.signature(st.dataframe).parameters.get('width')
+    kwargs = {'width': 'stretch'} if width and isinstance(width.default, str) else {'use_container_width': True}
+    st.dataframe(data, hide_index=True, **kwargs)
+
+
+def show_figure_preview(figure):
+    buffer = io.BytesIO()
+    figure.savefig(buffer, format='png', dpi=120, bbox_inches='tight', facecolor='white')
+    width = inspect.signature(st.image).parameters.get('width')
+    kwargs = {'width': 'stretch'} if width and isinstance(width.default, str) else {'use_column_width': True}
+    st.image(buffer.getvalue(), **kwargs)
+
+
+def ui_key(scope, field):
+    return f'ui:{st.session_state.get("_bp_revision", 0)}:{scope}:{field}'
+
+
+def _text(label, field, values, scope, help=None):
+    values[field] = st.text_input(label, value=str(values[field]), key=ui_key(scope, field), help=help)
+
+
+def _check(label, field, values, scope, help=None):
+    values[field] = st.checkbox(label, value=bool(values[field]), key=ui_key(scope, field), help=help)
+
+
+def _number(label, field, values, scope, low=None, high=None, step=0.1, integer=False, disabled=False, help=None):
+    cast = int if integer else float
+    kwargs = {'value': cast(values[field]), 'step': cast(step), 'key': ui_key(scope, field),
+              'disabled': disabled, 'help': help}
+    if low is not None:
+        kwargs['min_value'] = cast(low)
+    if high is not None:
+        kwargs['max_value'] = cast(high)
+    if not integer:
+        kwargs['format'] = '%.6g'
+    values[field] = st.number_input(label, **kwargs)
+
+
+def _select(label, field, values, scope, options, format_func=None):
+    value = values.get(field)
+    kwargs = {'index': options.index(value) if value in options else 0, 'key': ui_key(scope, field)}
+    if format_func is not None:
+        kwargs['format_func'] = format_func
+    values[field] = st.selectbox(label, options, **kwargs)
+
+
+def _color(label, field, values, scope):
+    values[field] = st.color_picker(label, value=mpl.colors.to_hex(values[field]), key=ui_key(scope, field))
+
+
+def sidebar_controls(g, count):
+    scope = 'global'
+    with st.sidebar:
+        st.header('Układ figury')
+        _check('Pokaż dwa panele DOS', 'show_dos', g, scope,
+               'Każdy zestaw: pasma | DOS noSOC | DOS SOC. Wyłączenie pozostawia same pasma.')
+        g['ncols'] = min(max(1, int(g['ncols'])), count)
+        _number('Zestawy w jednym wierszu', 'ncols', g, scope, 1, count, 1, integer=True)
+        _check('Wspólna oś energii między zestawami', 'share_y', g, scope)
+        st.caption('W obrębie zestawu pasma i oba DOS zawsze mają wspólną oś energii.')
+        _check('Normalizuj ścieżki k do 0–1', 'normalize_x', g, scope)
+        with st.expander('Energia i punkty k', expanded=True):
+            _text('Etykieta osi energii', 'ylabel', g, scope)
+            _text('Etykieta osi k', 'xlabel', g, scope)
+            _number('Y min [eV]', 'ymin', g, scope)
+            _number('Y max [eV]', 'ymax', g, scope)
+            _text('Etykiety punktów k', 'k_labels_raw', g, scope)
+            _text('Pozycje punktów k', 'k_positions_raw', g, scope,
+                  'Liczby oddzielone przecinkami. Po wyłączeniu normalizacji podaj wartości w jednostkach pliku.')
+        with st.expander('Panele DOS', expanded=g['show_dos']):
+            _text('Etykieta osi poziomej DOS', 'dos_xlabel', g, scope,
+                  'Jednostka musi odpowiadać danym. Aplikacja nie przelicza automatycznie DOS na atom ani komórkę.')
+            _check('Automatyczny zakres DOS', 'dos_auto_xlim', g, scope)
+            _check('Jednakowy zakres DOS noSOC i SOC', 'dos_common_xlim', g, scope,
+                   'Przy automatycznej skali dopasowuje oba panele danego zestawu do wspólnego maksimum.')
+            _number('DOS min', 'dos_xmin', g, scope, disabled=g['dos_auto_xlim'])
+            _number('DOS max', 'dos_xmax', g, scope, disabled=g['dos_auto_xlim'])
+            _number('Względna szerokość pasm', 'band_width_ratio', g, scope, 0.1, 10.0)
+            _number('Względna szerokość jednego DOS', 'dos_width_ratio', g, scope, 0.1, 10.0)
+            _number('Odstęp między pasmami i DOS', 'inner_wspace', g, scope, 0.0, 2.0, 0.02)
+            _check('Legendy w panelach DOS', 'dos_legend', g, scope)
+            _check('Wypełnienie pod krzywymi DOS', 'dos_fill', g, scope)
+            _number('Przezroczystość wypełnienia', 'dos_fill_alpha', g, scope, 0.0, 1.0, 0.05)
+        with st.expander('Typografia i legendy'):
+            _select('Rodzina czcionki', 'font_family', g, scope, FONTS)
+            _text('Tytuł całej figury', 'suptitle', g, scope)
+            for label, field in [('Tytuł główny [pt]', 'suptitle_size'), ('Tytuły paneli [pt]', 'title_size'),
+                                 ('Opisy osi [pt]', 'label_size'), ('Liczby na osiach [pt]', 'tick_size'),
+                                 ('Legenda [pt]', 'legend_fontsize')]:
+                _number(label, field, g, scope, 5, 48, 1, integer=True)
+            _check('Legenda pasm noSOC/SOC', 'legend', g, scope)
+            _select('Położenie legend', 'legend_loc', g, scope, LEGEND_LOCS)
+        with st.expander('Linie pomocnicze i tło'):
+            _check('Linie pionowe w punktach k', 'show_k_lines', g, scope)
+            _color('Kolor linii k', 'kline_color', g, scope)
+            _number('Grubość linii k', 'kline_width', g, scope, 0.1, 4.0)
+            _number('Przezroczystość linii k', 'kline_alpha', g, scope, 0.0, 1.0, 0.05)
+            _check('Linia E=0', 'show_zero', g, scope)
+            _color('Kolor E=0', 'zero_color', g, scope)
+            _number('Grubość E=0', 'zero_width', g, scope, 0.1, 4.0)
+            _select('Styl E=0', 'zero_style_name', g, scope, list(LINE_STYLES))
+            _check('Zaznacz przedział energii', 'show_gap_band', g, scope)
+            _number('Dolna granica przedziału', 'gap_low', g, scope)
+            _number('Górna granica przedziału', 'gap_high', g, scope)
+            _color('Kolor przedziału', 'gap_color', g, scope)
+            _number('Przezroczystość przedziału', 'gap_alpha', g, scope, 0.0, 1.0, 0.05)
+            _check('Pozioma siatka', 'grid_y', g, scope)
+        with st.expander('Wymiary, marginesy i eksport'):
+            _number('Szerokość figury [cale]', 'fig_w', g, scope, 4.0, 40.0, 0.5)
+            _number('Wysokość figury [cale]', 'fig_h', g, scope, 3.0, 40.0, 0.5)
+            _number('DPI pliku PNG', 'dpi', g, scope, 72, 600, 50, integer=True)
+            _number('Odstęp między zestawami w poziomie', 'wspace', g, scope, 0.0, 2.0, 0.02)
+            _number('Odstęp między wierszami', 'hspace', g, scope, 0.0, 2.0, 0.02)
+            for label, field in [('Margines lewy', 'margin_left'), ('Prawa krawędź wykresów', 'margin_right'),
+                                 ('Margines dolny', 'margin_bottom'), ('Górna krawędź wykresów', 'margin_top')]:
+                _number(label, field, g, scope, 0.0, 1.0, 0.01)
+            _number('Odstęp tytułu od panelu', 'title_pad', g, scope, 0, 40, 1, integer=True)
+            _number('Grubość ramek', 'spine_width', g, scope, 0.1, 4.0)
+            _select('Kierunek ticków', 'tick_direction', g, scope, ['out', 'in', 'inout'])
+
+
+def band_controls(p, channel, soc_names):
+    title = 'noSOC' if channel == 'base' else 'SOC'
+    scope = p['base_name'] + ':' + channel
+    if channel == 'soc':
+        _select('Plik pasm SOC', 'soc_name', p, scope, [''] + soc_names,
+                lambda x: x or '— brak —')
+    _number(f'Eref {title} [eV]', 'energy_ref_' + channel, p, scope,
+            help='Na wykresie: E z pliku minus Eref. Domyślnie taki sam Eref otrzyma odpowiadający DOS.')
+    a, b = st.columns(2)
+    with a:
+        _color('Kolor ' + title, channel + '_color', p, scope)
+        _number('Grubość ' + title, channel + '_line_width', p, scope, 0.1, 5.0)
+    with b:
+        _select('Styl ' + title, channel + '_style', p, scope, list(LINE_STYLES.values()),
+                lambda value: next(name for name, val in LINE_STYLES.items() if val == value))
+        _number('Przezroczystość ' + title, channel + '_alpha', p, scope, 0.0, 1.0, 0.05)
+    _text('Nazwa w legendzie ' + title, channel + '_label', p, scope)
+
+
+def dos_controls(p, channel, sources):
+    title = 'noSOC' if channel == 'base' else 'SOC'
+    scope = p['base_name'] + ':dos_' + channel
+    _text('Tytuł panelu DOS ' + title, 'dos_' + channel + '_title', p, scope)
+    saved_by_file = {cfg['file']: cfg for cfg in p['dos_' + channel]}
+    selected = st.multiselect('Pliki DOS ' + title + ' dla tego zestawu', list(sources),
+                             default=[name for name in saved_by_file if name in sources],
+                             key=ui_key(scope, 'files'))
+    st.caption('Możesz wybrać kilka plików lub kilka kolumn — np. całkowity DOS i wkłady pierwiastków.')
+    updated = []
+    curve_count = 0
+    for name in selected:
+        table = cached_dos(sources[name])
+        matrix, names = table['data'], table['column_names']
+        cfg = default_dos_config(name)
+        cfg.update(copy.deepcopy(saved_by_file.get(name, {})))
+        file_scope = scope + ':' + name
+        with st.expander(f'{title} · {name}', expanded=len(selected) <= 2):
+            st.caption(f'{matrix.shape[0]} wierszy · {matrix.shape[1]} kolumn. Energia w eV; kropka dziesiętna.')
+            for warning in table['warnings']:
+                st.caption(warning)
+            wide_table({f'{i + 1}: {names[i]}': matrix[:5, i] for i in range(matrix.shape[1])})
+            _select('Kolumna energii', 'energy_column', cfg, file_scope,
+                    list(range(matrix.shape[1])), lambda i: f'{i + 1}: {names[i]}')
+            choices = [i for i in range(matrix.shape[1]) if i != cfg['energy_column']]
+            current_columns = [i for i in cfg['density_columns'] if i in choices]
+            cfg['density_columns'] = st.multiselect(
+                'Kolumny DOS do narysowania', choices, default=current_columns,
+                format_func=lambda i: f'{i + 1}: {names[i]}',
+                key=ui_key(file_scope, f'columns:{cfg["energy_column"]}:{matrix.shape[1]}'))
+            if not cfg['density_columns']:
+                st.warning('Wybierz co najmniej jedną kolumnę DOS, aby narysować krzywą z tego pliku.')
+            _select('Energia odniesienia DOS', 'reference_mode', cfg, file_scope, ['bands', 'manual'],
+                    lambda x: 'Taka sama jak dla pasm ' + title if x == 'bands' else 'Własna wartość Eref DOS')
+            _number('Własne Eref DOS [eV]', 'energy_ref', cfg, file_scope,
+                    disabled=cfg['reference_mode'] == 'bands',
+                    help='Jeśli plik DOS zawiera już E − EF, wybierz własne Eref i wpisz 0, aby nie przesuwać energii drugi raz.')
+            active_ref = p['energy_ref_' + channel] if cfg['reference_mode'] == 'bands' else cfg['energy_ref']
+            st.caption(f'Rysowana energia: E z pliku DOS − ({active_ref:g} eV).')
+            _number('Mnożnik DOS', 'factor', cfg, file_scope,
+                    help='1 zachowuje wartości. −1 odbija wybraną serię na drugą stronę osi, np. dla kanału spinowego.')
+            for col in cfg['density_columns']:
+                curve = default_curve_config(name, col, channel, curve_count)
+                curve.update(cfg['curves'].get(str(col), {}))
+                curve_scope = file_scope + ':curve:' + str(col)
+                st.markdown(f'**Krzywa z kolumny {col + 1}**')
+                _text('Nazwa w legendzie', 'label', curve, curve_scope)
+                a, b = st.columns(2)
+                with a:
+                    _color('Kolor DOS', 'color', curve, curve_scope)
+                    _number('Grubość DOS', 'line_width', curve, curve_scope, 0.1, 5.0)
+                with b:
+                    _select('Styl DOS', 'line_style', curve, curve_scope, list(LINE_STYLES.values()),
+                            lambda value: next(name for name, val in LINE_STYLES.items() if val == value))
+                    _number('Przezroczystość DOS', 'alpha', curve, curve_scope, 0.0, 1.0, 0.05)
+                cfg['curves'][str(col)] = curve
+                curve_count += 1
+        updated.append(cfg)
+    p['dos_' + channel] = updated
+
+
+def queue_document(project, gist=None):
+    doc = load_project_dict(project)
+    if gist is not None:
+        doc['name'] = gist_name(gist)
+    st.session_state['_bp_pending'] = {'doc': doc, 'gist': gist}
+
+
+def apply_pending_document():
+    pending = st.session_state.pop('_bp_pending', None)
+    if pending is None:
+        return
+    st.session_state['_bp_doc'] = pending['doc']
+    st.session_state['_bp_loaded_gist'] = pending.get('gist')
+    st.session_state['_bp_revision'] = st.session_state.get('_bp_revision', 0) + 1
+    st.session_state.pop('_bp_exports', None)
+    for key in list(st.session_state.keys()):
+        if key.startswith('ui:'):
+            del st.session_state[key]
+
+
+def project_controls(doc):
+    token = ''
+    with st.expander('💾 Projekt: zapisz / wczytaj ustawienia i dane', expanded=False):
+        st.caption('Projekt przechowuje wszystkie pasma, pliki DOS, ich przypisania i wygląd figury.')
+        project_upload = st.file_uploader('Wczytaj projekt JSON', type=['json'], key=ui_key('project', 'upload'))
+        if st.button('Wczytaj projekt z pliku', disabled=project_upload is None, key='load_json'):
+            try:
+                queue_document(read_project_json(project_upload.getvalue()))
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+        st.markdown('**GitHub Gist**')
+        try:
+            secret_token = str(st.secrets.get('GITHUB_TOKEN', '')).strip()
+        except Exception:
+            secret_token = ''
+        manual_token = st.text_input('GitHub Personal Access Token', type='password', key='github_manual_token',
+                                     help='Pozostaw puste, jeśli GITHUB_TOKEN jest ustawiony w Streamlit Secrets.')
+        token = manual_token.strip() or secret_token
+        if secret_token and not manual_token:
+            st.caption('Połączenie korzysta z GITHUB_TOKEN ustawionego w Streamlit Secrets.')
+        fingerprint = hashlib.sha256(token.encode()).hexdigest()
+        if fingerprint != st.session_state.get('_bp_token_id'):
+            st.session_state['_bp_token_id'] = fingerprint
+            st.session_state.pop('_bp_gist_list', None)
+            st.session_state['_bp_loaded_gist'] = None
+        _text('Nazwa projektu na GitHub', 'name', doc, 'project')
+        if st.button('Odśwież listę projektów z GitHub', disabled=not token):
+            try:
+                with st.spinner('Pobieranie listy projektów…'):
+                    st.session_state['_bp_gist_list'] = list_gist_projects(token)
+            except Exception as exc:
+                st.error(str(exc))
+        projects = st.session_state.get('_bp_gist_list', [])
+        index = {item['id']: item for item in projects}
+        selected_id = st.selectbox(
+            'Zapisane projekty na GitHub', [''] + list(index),
+            format_func=lambda i: '— wybierz projekt do wczytania —' if not i else
+            f'{index[i]["name"]} | {index[i]["updated_at"][:10]} | {i[:8]}…',
+            key=ui_key('project', 'gist_selection'))
+        manual_id = st.text_input('ID lub adres Gista (opcjonalnie, tylko do wczytania)',
+                                   key=ui_key('project', 'gist_id'))
+        active_id = manual_id.strip() or selected_id
+        if st.button('Wczytaj wybrany projekt z GitHub', disabled=not active_id, key='load_gist'):
+            try:
+                with st.spinner('Pobieranie projektu wraz z danymi…'):
+                    project, gist = load_project_from_gist(active_id, token)
+                    queue_document(project, gist)
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+        if selected_id:
+            st.caption(f'Gist: {selected_id}')
+        st.caption('Lista służy do odczytu. Przycisk „Zapisz jako nowy projekt” zawsze tworzy osobny Gist.')
+    return token
+
+
+def upload_controls(doc):
+    st.subheader('1. Dane')
+    st.write('Wczytaj pasma oraz osobno DOS noSOC i DOS SOC. Przypisania do zestawów wybierzesz niżej.')
+    left, right = st.columns(2)
+    labels = [('base_files', 'Pasma podstawowe / noSOC', left),
+              ('soc_files', 'Pasma SOC', right),
+              ('dos_base_files', 'DOS noSOC', left), ('dos_soc_files', 'DOS SOC', right)]
+    changed = False
+    for key, label, container in labels:
+        with container:
+            # No extension filter: QE PDOS files often have nonstandard names.
+            uploads = st.file_uploader(label, accept_multiple_files=True, key=ui_key('upload', key),
+                                       help='Plik tekstowy. Pasma: x E i puste linie między pasmami. DOS: energia i kolumny gęstości.')
+            for item in uploads or []:
+                raw = item.getvalue()
+                if doc[key].get(item.name) == raw:
+                    continue
+                try:
+                    reader = cached_bands if key in ('base_files', 'soc_files') else cached_dos
+                    reader(raw)
+                    doc[key][item.name] = raw
+                    changed = True
+                except ValueError as exc:
+                    st.error(f'{item.name}: {exc}')
+            if doc[key]:
+                st.caption('Dostępne: ' + ', '.join(doc[key]))
+    if changed:
+        st.session_state.pop('_bp_exports', None)
+    saved = {p['base_name']: p for p in doc['panels']}
+    doc['panels'] = [saved.get(name, default_panel_config(name, i + 1))
+                     for i, name in enumerate(doc['base_files'])]
+    with st.expander('Format danych DOS i odniesienie energii'):
+        st.write('DOS jest rysowany poziomo, energia pionowo. Domyślnie kolumna 1 to energia w eV, '
+                 'a kolumna 2 to DOS. Wybierz inne kolumny, jeśli Twój plik ma inny układ.')
+        st.code('# E(eV)  DOS_W  DOS_Se\n-2.0     0.12   0.08\n-1.0     0.35   0.22\n 0.0     0.00   0.00\n 1.0     0.27   0.31', language='text')
+        st.write('Dodatkowe kolumny nie są wybierane automatycznie: mogą zawierać np. całkę DOS. '
+                 'Obsługiwane są tabele tekstowe ze spacjami, tabulatorami, przecinkami lub średnikami; '
+                 'separatorem dziesiętnym jest kropka. Surowy DOSCAR wymaga wcześniejszego eksportu do tabeli.')
+        st.write('Domyślnie DOS i pasma używają tego samego Eref dla noSOC lub SOC. '
+                 'Dla pliku DOS zawierającego już E − EF wybierz własne Eref DOS = 0. '
+                 'Wartości DOS pozostają w jednostkach pliku, chyba że podasz mnożnik.')
+
+
+def panel_controls(doc):
+    st.subheader('2. Zestawy: pasma + DOS noSOC + DOS SOC')
+    st.caption('Wybierz zestaw do edycji. Tytuły obsługują np. WSe_2, WSe_{17}Al oraz $E_F$.')
+    by_name = {p['base_name']: p for p in doc['panels']}
+    selected_name = st.selectbox('Edytowany zestaw', list(by_name), key=ui_key('panels', 'selected'))
+    p = by_name[selected_name]
+    scope = selected_name + ':panel'
+    a, b = st.columns([1, 3])
+    with a:
+        p['order'] = min(max(1, int(p['order'])), len(by_name))
+        _number('Pozycja w siatce', 'order', p, scope, 1, len(by_name), 1, integer=True)
+    with b:
+        _text('Tytuł panelu pasm', 'title', p, scope)
+    tabs = st.tabs(['Pasma noSOC', 'Pasma SOC', 'DOS noSOC', 'DOS SOC'])
+    with tabs[0]:
+        band_controls(p, 'base', list(doc['soc_files']))
+        bands = cached_bands(doc['base_files'][p['base_name']])
+        st.caption(f'{len(bands)} pasm; {len(bands[0])} punktów w pierwszym paśmie.')
+    with tabs[1]:
+        band_controls(p, 'soc', list(doc['soc_files']))
+    with tabs[2]:
+        dos_controls(p, 'base', doc['dos_base_files'])
+    with tabs[3]:
+        dos_controls(p, 'soc', doc['dos_soc_files'])
+    if not doc['global']['show_dos'] and (p['dos_base'] or p['dos_soc']):
+        st.info('Aby wyświetlić przypisane DOS, włącz „Pokaż dwa panele DOS” w lewym menu.')
+    wide_table([
+        {'Pozycja': i + 1, 'Tytuł': item['title'], 'Pasma SOC': item['soc_name'] or '—',
+         'DOS noSOC': ', '.join(x['file'] for x in item['dos_base']) or '—',
+         'DOS SOC': ', '.join(x['file'] for x in item['dos_soc']) or '—'}
+        for i, item in enumerate(sorted(doc['panels'], key=lambda x: x['order']))
+    ])
+
+
+def export_controls(fig, project, settings):
+    st.subheader('4. Eksport wykresu')
+    signature = hashlib.sha256(serialize_project(project)).hexdigest()
+    if st.session_state.get('_bp_exports', {}).get('signature') != signature:
+        st.session_state.pop('_bp_exports', None)
+    st.caption('Przygotuj pliki po zakończeniu edycji. PDF i SVG zachowują linie wektorowe.')
+    if st.button('Przygotuj PNG / PDF / SVG', key='prepare_exports'):
+        try:
+            payloads = {}
+            with st.spinner('Przygotowanie plików…'):
+                for fmt in ('png', 'pdf', 'svg'):
+                    if fmt == 'png' and settings['fig_w'] * settings['fig_h'] * settings['dpi'] ** 2 > 40_000_000:
+                        st.warning('PNG przekroczyłby 40 mln pikseli. Zmniejsz DPI lub rozmiar figury. PDF i SVG są dostępne.')
+                        continue
+                    buffer = io.BytesIO()
+                    fig.savefig(buffer, format=fmt, dpi=settings['dpi'], bbox_inches='tight', facecolor='white')
+                    payloads[fmt] = buffer.getvalue()
+            st.session_state['_bp_exports'] = {'signature': signature, 'files': payloads}
+        except Exception as exc:
+            st.error('Nie udało się przygotować eksportu: ' + str(exc))
+    exports = st.session_state.get('_bp_exports', {}).get('files', {})
+    containers = st.columns(3)
+    for container, fmt, mime in zip(containers, ['png', 'pdf', 'svg'], ['image/png', 'application/pdf', 'image/svg+xml']):
+        if fmt in exports:
+            container.download_button('Pobierz ' + fmt.upper(), exports[fmt],
+                                      file_name='band_structures_dos.' + fmt, mime=mime, key='download_' + fmt)
+
+
+def save_controls(doc, project, token):
+    st.subheader('5. Zapis projektu')
+    a, b = st.columns(2)
+    with a:
+        st.download_button('Pobierz projekt JSON', serialize_project(project),
+                           file_name=PROJECT_FILENAME, mime='application/json', key='download_project')
+        st.caption('Kopia zawiera pasma, DOS oraz ustawienia wszystkich zestawów.')
+    with b:
+        if st.button('Zapisz jako nowy projekt na GitHub', disabled=not token, key='save_new'):
+            try:
+                with st.spinner('Tworzenie nowego projektu…'):
+                    result = save_gist_project(project, token)
+                st.session_state['_bp_loaded_gist'] = result
+                st.session_state.pop('_bp_gist_list', None)
+                st.success(f'Utworzono nowy Gist: {result["id"]}.')
+                st.code(result['id'], language=None)
+            except Exception as exc:
+                st.error(str(exc))
+        loaded = st.session_state.get('_bp_loaded_gist')
+        if loaded:
+            same_name = gist_name(loaded) == doc['name'].strip()
+            st.caption(f'Wczytany / ostatnio utworzony projekt: {gist_name(loaded)} · {loaded["id"][:8]}…')
+            if not same_name:
+                st.caption('Nazwa została zmieniona. Użyj „Zapisz jako nowy projekt”, aby zachować poprzednią wersję.')
+            if st.button('Zapisz zmiany w tym projekcie', disabled=not token or not same_name, key='save_existing'):
+                try:
+                    result = save_gist_project(project, token, loaded['id'])
+                    st.session_state['_bp_loaded_gist'] = result
+                    st.session_state.pop('_bp_gist_list', None)
+                    st.success(f'Zaktualizowano projekt: {doc["name"]}.')
+                except Exception as exc:
+                    st.error(str(exc))
+
+
+def main():
+    st.set_page_config(page_title='Band Structure Plotter + DOS', layout='wide')
+    apply_pending_document()
+    if '_bp_doc' not in st.session_state:
+        st.session_state['_bp_doc'] = new_document()
+    doc = st.session_state['_bp_doc']
+    st.title('Band Structure Plotter + DOS')
+    st.caption('Pasma, DOS noSOC i DOS SOC — trzy wyrównane panele dla każdego materiału.')
+    token = project_controls(doc)
+    upload_controls(doc)
+    if not doc['base_files']:
+        st.info('Wczytaj plik pasm podstawowych albo zapisany projekt. Następnie dodaj i przypisz pliki DOS.')
+        st.info(FOOTER)
+        return
+    sidebar_controls(doc['global'], len(doc['panels']))
+    panel_controls(doc)
+    if not doc['name'].strip():
+        st.error('Wpisz nazwę projektu w sekcji zapisu u góry strony.')
+        return
+    project = project_from_document(doc)
+    st.subheader('3. Podgląd')
+    figure = None
     try:
-        secret_token = str(st.secrets.get('GITHUB_TOKEN', ''))
-    except Exception:
-        secret_token = ''
-    gh_token = st.text_input(
-        'GitHub Personal Access Token',
-        value=secret_token,
-        type='password',
-        help='Możesz wpisać token ręcznie albo ustawić GITHUB_TOKEN w Streamlit Secrets. Token nie jest zapisywany w projekcie.',
-    )
-    project_name = st.text_input('Nazwa projektu na GitHub', value=st.session_state.get('project_name', 'Mój projekt pasmowy'))
-
-    lc1, lc2 = st.columns([1, 2])
-    if lc1.button('Odśwież listę projektów z GitHub', disabled=not gh_token.strip()):
-        try:
-            gists = gist_api('GET', 'https://api.github.com/gists?per_page=100', gh_token)
-            projects = []
-            for item in gists:
-                files = item.get('files', {})
-                if 'bandplot_project.json' in files:
-                    desc = item.get('description') or 'Projekt bez nazwy'
-                    if desc.startswith('Band Structure Plotter | '):
-                        desc = desc.split(' | ', 1)[1]
-                    projects.append({
-                        'id': item.get('id', ''),
-                        'name': desc,
-                        'updated_at': item.get('updated_at', ''),
-                        'url': item.get('html_url', ''),
-                    })
-            st.session_state['github_projects'] = projects
-            if projects:
-                st.success(f'Znaleziono {len(projects)} projekt(ów).')
-            else:
-                st.info('Nie znaleziono Gistów zawierających bandplot_project.json.')
-        except Exception as exc:
-            st.error(str(exc))
-
-    projects = st.session_state.get('github_projects', [])
-    selected_gist_id = ''
-    selected_project_name = ''
-    if projects:
-        labels = ['➕ Utwórz nowy projekt'] + [
-            f"{p['name']}  |  {p['updated_at'][:10]}  |  {p['id'][:8]}…" for p in projects
-        ]
-        selected_label = st.selectbox('Zapisane projekty na GitHub', labels, index=0)
-        if selected_label != '➕ Utwórz nowy projekt':
-            selected = projects[labels.index(selected_label) - 1]
-            selected_gist_id = selected['id']
-            selected_project_name = selected['name']
-            st.caption(f"Wybrany Gist: {selected['id']}")
-            if selected.get('url'):
-                st.markdown(f"[Otwórz Gist na GitHub]({selected['url']})")
-
-    gist_id = st.text_input(
-        'ID Gista (opcjonalnie: ręcznie, tylko do wczytania)',
-        value='',
-        help='To pole służy tylko do ręcznego wczytania Gista. Zapis nie używa zapamiętanego ID z poprzedniej sesji.',
-    )
-    active_gist_id = selected_gist_id or gist_id.strip()
-    c1, c2 = st.columns(2)
-    if c1.button('Wczytaj wybrany projekt z GitHub', disabled=not active_gist_id):
-        try:
-            project, data = load_project_from_gist(active_gist_id, gh_token)
-            load_project_dict(project)
-            st.session_state['gist_id'] = active_gist_id
-            desc = data.get('description') or ''
-            if desc.startswith('Band Structure Plotter | '):
-                st.session_state['project_name'] = desc.split(' | ', 1)[1]
-            st.rerun()
-        except Exception as exc:
-            st.error(str(exc))
-    st.caption('Zapis do Gista pojawi się niżej po utworzeniu bieżącej konfiguracji projektu.')
-
-# ---- Data upload ----------------------------------------------------------
-st.subheader('1. Dane')
-st.write('Wczytaj podstawowe pasma jako panele. Pliki SOC wczytaj osobno i przypisz do wybranego panelu.')
-base_uploads = st.file_uploader('Pasma podstawowe / noSOC', type=['gnu', 'dat', 'txt'], accept_multiple_files=True, key='base_uploads')
-soc_uploads = st.file_uploader('Pasma SOC (opcjonalnie)', type=['gnu', 'dat', 'txt'], accept_multiple_files=True, key='soc_uploads')
-
-base_sources = dict(st.session_state.get('project_base_sources', {}))
-soc_sources = dict(st.session_state.get('project_soc_sources', {}))
-for f in base_uploads or []:
-    base_sources[f.name] = f.getvalue()
-for f in soc_uploads or []:
-    soc_sources[f.name] = f.getvalue()
-
-if not base_sources:
-    st.info('Wczytaj co najmniej jeden plik z pasmami podstawowymi albo załaduj zapisany projekt.')
-    st.stop()
-
-base_datasets, soc_datasets, errors = {}, {}, []
-for name, raw in base_sources.items():
-    try:
-        base_datasets[name] = parse_gnu_bytes(raw)
+        settings = derived_settings(doc['global'])
+        records = make_panel_records(doc)
+        figure = make_figure(records, settings)
+        show_figure_preview(figure)
+        export_controls(figure, project, settings)
     except Exception as exc:
-        errors.append(f'{name}: {exc}')
-for name, raw in soc_sources.items():
-    try:
-        soc_datasets[name] = parse_gnu_bytes(raw)
-    except Exception as exc:
-        errors.append(f'{name}: {exc}')
-if errors:
-    st.error('Nie udało się odczytać:\n' + '\n'.join(errors))
-if not base_datasets:
-    st.stop()
+        st.error('Nie można narysować figury: ' + str(exc))
+        st.caption('Sprawdź zakresy osi, wybrane kolumny i składnię napisów MathText.')
+    finally:
+        if figure is not None:
+            plt.close(figure)
+    save_controls(doc, project, token)
+    st.info(FOOTER)
 
-# ---- Global settings -----------------------------------------------------
-g = project_global
-with st.sidebar:
-    st.header('Układ')
-    ncols = st.number_input('Liczba kolumn', 1, max(1, len(base_datasets)), min(int(g['ncols']), len(base_datasets)), 1)
-    share_y = st.checkbox('Wspólna oś Y', value=bool(g['share_y']))
-    normalize_x = st.checkbox('Normalizuj każdą ścieżkę k do 0–1', value=bool(g['normalize_x']))
 
-    st.header('Osie i etykiety')
-    ylabel = st.text_input('Etykieta osi Y', value=g['ylabel'], help='Możesz używać np. E - E_F (eV), WSe_2 albo składni MathText $E_F$.')
-    xlabel = st.text_input('Etykieta osi X', value=g['xlabel'])
-    ymin = st.number_input('Y min [eV]', value=float(g['ymin']), step=0.1, format='%.3f')
-    ymax = st.number_input('Y max [eV]', value=float(g['ymax']), step=0.1, format='%.3f')
-    k_labels_raw = st.text_input('Etykiety punktów k', value=g['k_labels_raw'])
-    default_positions = g['k_positions_raw']
-    if normalize_x and not loaded_project:
-        default_positions = '0,0.366,0.577,1'
-    k_positions_raw = st.text_input('Pozycje punktów k', value=default_positions)
-
-    st.header('Typografia')
-    fonts = ['DejaVu Sans', 'DejaVu Serif', 'STIXGeneral', 'sans-serif', 'serif']
-    font_family = st.selectbox('Rodzina czcionki', fonts, index=fonts.index(g['font_family']) if g['font_family'] in fonts else 0)
-    suptitle = st.text_input('Tytuł całej figury', value=g['suptitle'])
-    suptitle_size = st.slider('Rozmiar tytułu głównego', 8, 30, int(g['suptitle_size']))
-    title_size = st.slider('Rozmiar tytułów paneli', 7, 26, int(g['title_size']))
-    label_size = st.slider('Rozmiar opisów osi', 7, 24, int(g['label_size']))
-    tick_size = st.slider('Rozmiar ticków', 6, 22, int(g['tick_size']))
-
-    st.header('Linie pomocnicze')
-    show_k_lines = st.checkbox('Pionowe linie w punktach k', value=bool(g['show_k_lines']))
-    kline_color = st.color_picker('Kolor linii k', g['kline_color'])
-    kline_width = st.slider('Grubość linii k', 0.2, 2.0, float(g['kline_width']), 0.1)
-    kline_alpha = st.slider('Przezroczystość linii k', 0.05, 1.0, float(g['kline_alpha']), 0.05)
-    show_zero = st.checkbox('Linia E = 0', value=bool(g['show_zero']))
-    zero_color = st.color_picker('Kolor E = 0', g['zero_color'])
-    zero_width = st.slider('Grubość E = 0', 0.2, 2.5, float(g['zero_width']), 0.1)
-    styles_named = ['kropkowana', 'przerywana', 'ciągła']
-    zero_style_name = st.selectbox('Styl E = 0', styles_named, index=styles_named.index(g['zero_style_name']) if g['zero_style_name'] in styles_named else 1)
-    zero_style = {'kropkowana': ':', 'przerywana': '--', 'ciągła': '-'}[zero_style_name]
-
-    st.header('Legenda SOC')
-    legend = st.checkbox('Pokaż legendę, gdy panel ma SOC', value=bool(g.get('legend', True)))
-    legend_locs = ['best', 'upper right', 'upper left', 'lower left', 'lower right', 'lower center', 'upper center']
-    legend_loc = st.selectbox('Położenie legendy', legend_locs, index=legend_locs.index(g.get('legend_loc', 'lower center')) if g.get('legend_loc') in legend_locs else 5)
-    legend_fontsize = st.slider('Rozmiar legendy', 6, 20, int(g.get('legend_fontsize', 10)))
-
-    st.header('Tło / przerwa energetyczna')
-    show_gap_band = st.checkbox('Zaznacz poziomy przedział energii', value=bool(g['show_gap_band']))
-    gap_low = st.number_input('Dolna granica przedziału', value=float(g['gap_low']), step=0.1)
-    gap_high = st.number_input('Górna granica przedziału', value=float(g['gap_high']), step=0.1)
-    gap_color = st.color_picker('Kolor przedziału', g['gap_color'])
-    gap_alpha = st.slider('Przezroczystość przedziału', 0.05, 0.8, float(g['gap_alpha']), 0.05)
-
-    st.header('Rozmiar figury')
-    fig_w = st.slider('Szerokość [cale]', 4.0, 24.0, float(g['fig_w']), 0.5)
-    fig_h = st.slider('Wysokość [cale]', 3.0, 24.0, float(g['fig_h']), 0.5)
-    dpi = st.slider('DPI PNG', 100, 600, int(g['dpi']), 50)
-
-    with st.expander('Zaawansowany układ'):
-        wspace = st.slider('Odstęp poziomy', 0.0, 1.0, float(g['wspace']), 0.01)
-        hspace = st.slider('Odstęp pionowy', 0.0, 1.0, float(g['hspace']), 0.01)
-        margin_left = st.slider('Margines lewy', 0.02, 0.25, float(g['margin_left']), 0.01)
-        margin_right = st.slider('Margines prawy', 0.70, 0.99, float(g['margin_right']), 0.01)
-        margin_bottom = st.slider('Margines dolny', 0.02, 0.25, float(g['margin_bottom']), 0.01)
-        margin_top = st.slider('Margines górny', 0.70, 0.99, float(g['margin_top']), 0.01)
-        title_pad = st.slider('Odstęp tytułu od panelu', 0, 30, int(g['title_pad']))
-        spine_width = st.slider('Grubość ramek', 0.4, 2.5, float(g['spine_width']), 0.1)
-        grid_y = st.checkbox('Delikatna siatka pozioma', value=bool(g['grid_y']))
-        tick_dirs = ['out', 'in', 'inout']
-        tick_direction = st.selectbox('Kierunek ticków', tick_dirs, index=tick_dirs.index(g['tick_direction']) if g['tick_direction'] in tick_dirs else 0)
-
-mpl.rcParams['font.family'] = font_family
-try:
-    k_positions = parse_csv_floats(k_positions_raw)
-except Exception:
-    st.error('Niepoprawny zapis pozycji punktów k. Użyj np. 0,0.366,0.577,1')
-    st.stop()
-k_labels = [x.strip() for x in k_labels_raw.split(',') if x.strip()]
-if len(k_positions) != len(k_labels):
-    st.warning('Liczba pozycji punktów k i etykiet jest różna — ticki k nie zostaną ustawione.')
-
-# ---- Panels --------------------------------------------------------------
-st.subheader('2. Panele, kolejność i SOC')
-st.caption('Kolejność zmieniasz polem „Pozycja”. Dla indeksu dolnego wpisz np. WSe_2 lub WSe_{17}Al.')
-
-saved_by_base = {p.get('base_name'): p for p in project_panels_saved}
-panel_configs = []
-columns = st.columns(min(3, len(base_datasets)))
-line_styles = {'ciągła': '-', 'przerywana': '--', 'kropkowana': ':', 'kreska-kropka': '-.'}
-line_style_names = list(line_styles.keys())
-
-def style_name_from_value(value, fallback):
-    for name, val in line_styles.items():
-        if val == value:
-            return name
-    return fallback
-
-for i, (name, bands) in enumerate(base_datasets.items()):
-    saved = default_panel_config(name, i + 1)
-    saved.update(saved_by_base.get(name, {}))
-    with columns[i % len(columns)]:
-        with st.expander(f'{i+1}. {name}', expanded=(i < 3)):
-            order = st.number_input('Pozycja w siatce', 1, len(base_datasets), int(min(max(saved['order'], 1), len(base_datasets))), 1, key=f'p_order_{name}')
-            title = st.text_input('Tytuł panelu', value=saved['title'], key=f'p_title_{name}', help='Np. WSe_2 albo WSe_{17}Al. Możesz też używać MathText, np. $WSe_2$.')
-            energy_ref_base = st.number_input('Eref noSOC [eV]', value=float(saved['energy_ref_base']), step=0.1, format='%.6f', key=f'p_eref_base_{name}')
-
-            st.markdown('**Pasma podstawowe / noSOC**')
-            base_color = st.color_picker('Kolor noSOC', saved['base_color'], key=f'p_base_color_{name}')
-            base_lw = st.slider('Grubość noSOC', 0.2, 3.0, float(saved['base_line_width']), 0.1, key=f'p_base_lw_{name}')
-            base_alpha = st.slider('Przezroczystość noSOC', 0.1, 1.0, float(saved['base_alpha']), 0.05, key=f'p_base_alpha_{name}')
-            bsn = st.selectbox('Styl noSOC', line_style_names, index=line_style_names.index(style_name_from_value(saved['base_style'], 'ciągła')), key=f'p_base_style_{name}')
-            base_label = st.text_input('Nazwa w legendzie noSOC', value=saved['base_label'], key=f'p_base_label_{name}')
-
-            st.markdown('**Spin-orbita (SOC)**')
-            soc_options = ['— brak —'] + list(soc_datasets.keys())
-            saved_soc = saved.get('soc_name', '')
-            soc_index = soc_options.index(saved_soc) if saved_soc in soc_options else 0
-            soc_choice = st.selectbox('Plik SOC nakładany na ten panel', soc_options, index=soc_index, key=f'p_soc_{name}')
-            soc_name = '' if soc_choice == '— brak —' else soc_choice
-            energy_ref_soc = st.number_input('Eref SOC [eV]', value=float(saved['energy_ref_soc']), step=0.1, format='%.6f', key=f'p_eref_soc_{name}')
-            soc_color = st.color_picker('Kolor SOC', saved['soc_color'], key=f'p_soc_color_{name}')
-            soc_lw = st.slider('Grubość SOC', 0.2, 3.0, float(saved['soc_line_width']), 0.1, key=f'p_soc_lw_{name}')
-            soc_alpha = st.slider('Przezroczystość SOC', 0.1, 1.0, float(saved['soc_alpha']), 0.05, key=f'p_soc_alpha_{name}')
-            ssn = st.selectbox('Styl SOC', line_style_names, index=line_style_names.index(style_name_from_value(saved['soc_style'], 'przerywana')), key=f'p_soc_style_{name}')
-            soc_label = st.text_input('Nazwa w legendzie SOC', value=saved['soc_label'], key=f'p_soc_label_{name}')
-
-            st.caption(f'noSOC: {len(bands)} pasm; {len(bands[0])} punktów w pierwszym paśmie.' + (f'  SOC: {len(soc_datasets[soc_name])} pasm.' if soc_name else ''))
-            panel_configs.append({
-                'base_name': name, 'soc_name': soc_name, 'order': int(order), 'title': title,
-                'energy_ref_base': float(energy_ref_base), 'energy_ref_soc': float(energy_ref_soc),
-                'base_color': base_color, 'base_line_width': float(base_lw), 'base_alpha': float(base_alpha),
-                'base_style': line_styles[bsn], 'base_label': base_label,
-                'soc_color': soc_color, 'soc_line_width': float(soc_lw), 'soc_alpha': float(soc_alpha),
-                'soc_style': line_styles[ssn], 'soc_label': soc_label,
-            })
-
-settings = {
-    'ncols': int(ncols), 'share_y': share_y, 'normalize_x': normalize_x,
-    'ylabel': ylabel, 'xlabel': xlabel, 'ymin': float(ymin), 'ymax': float(ymax),
-    'k_labels': k_labels, 'k_positions': k_positions, 'k_labels_raw': k_labels_raw,
-    'k_positions_raw': k_positions_raw, 'font_family': font_family,
-    'show_k_lines': show_k_lines, 'kline_color': kline_color, 'kline_width': kline_width,
-    'kline_alpha': kline_alpha, 'show_zero': show_zero, 'zero_color': zero_color,
-    'zero_width': zero_width, 'zero_style': zero_style, 'zero_style_name': zero_style_name,
-    'show_gap_band': show_gap_band, 'gap_low': float(gap_low), 'gap_high': float(gap_high),
-    'gap_color': gap_color, 'gap_alpha': gap_alpha, 'fig_w': fig_w, 'fig_h': fig_h, 'dpi': dpi,
-    'suptitle': suptitle, 'suptitle_size': suptitle_size, 'title_size': title_size,
-    'label_size': label_size, 'tick_size': tick_size, 'wspace': wspace, 'hspace': hspace,
-    'margin_left': margin_left, 'margin_right': margin_right, 'margin_bottom': margin_bottom,
-    'margin_top': margin_top, 'title_pad': title_pad, 'spine_width': spine_width,
-    'grid_y': grid_y, 'tick_direction': tick_direction, 'legend': legend,
-    'legend_loc': legend_loc, 'legend_fontsize': legend_fontsize,
-}
-
-if ymin >= ymax:
-    st.error('Y min musi być mniejsze od Y max.')
-    st.stop()
-
-# Stable ordering even if two panels have the same requested position.
-original_index = {name: i for i, name in enumerate(base_datasets.keys())}
-panel_configs_sorted = sorted(panel_configs, key=lambda p: (p['order'], original_index[p['base_name']]))
-panel_records = []
-for p in panel_configs_sorted:
-    panel_records.append({
-        'config': p,
-        'base_bands': base_datasets[p['base_name']],
-        'soc_bands': soc_datasets.get(p['soc_name']) if p['soc_name'] else None,
-    })
-
-# ---- Preview and export --------------------------------------------------
-st.subheader('3. Podgląd')
-fig = make_figure(panel_records, settings)
-st.pyplot(fig, use_container_width=True)
-
-st.subheader('4. Eksport wykresu')
-export_cols = st.columns(3)
-for col, fmt, mime, label in [
-    (export_cols[0], 'png', 'image/png', 'Pobierz PNG'),
-    (export_cols[1], 'pdf', 'application/pdf', 'Pobierz PDF'),
-    (export_cols[2], 'svg', 'image/svg+xml', 'Pobierz SVG'),
-]:
-    buf = io.BytesIO()
-    fig.savefig(buf, format=fmt, dpi=dpi if fmt == 'png' else None, bbox_inches='tight')
-    buf.seek(0)
-    col.download_button(label, data=buf.getvalue(), file_name=f'band_structures.{fmt}', mime=mime)
-plt.close(fig)
-
-# ---- Project export / cloud save ----------------------------------------
-st.subheader('5. Zapis projektu')
-project = make_project(settings, panel_configs_sorted, base_sources, soc_sources)
-project_bytes = json.dumps(project, ensure_ascii=False, indent=2).encode('utf-8')
-sc1, sc2 = st.columns(2)
-sc1.download_button('Pobierz projekt JSON', data=project_bytes, file_name='bandplot_project.json', mime='application/json')
-
-with sc2:
-    st.caption('GitHub Gist przechowuje cały projekt (ustawienia + dane) w chmurze.')
-    if st.button('Zapisz projekt do GitHub Gist', disabled=not gh_token.strip()):
-        try:
-            payload = {
-                'description': f'Band Structure Plotter | {project_name.strip() or "Mój projekt pasmowy"}',
-                'public': False,
-                'files': {'bandplot_project.json': {'content': project_bytes.decode('utf-8')}},
-            }
-            # Nadpisujemy tylko projekt jawnie wybrany z listy.
-            # Wybór "Utwórz nowy projekt" zawsze tworzy osobny Gist,
-            # niezależnie od poprzednio zapisanych/wczytanych projektów.
-            if selected_gist_id:
-                result = gist_api('PATCH', f'https://api.github.com/gists/{selected_gist_id}', gh_token, payload)
-                action_msg = 'Nadpisano wybrany projekt'
-            else:
-                result = gist_api('POST', 'https://api.github.com/gists', gh_token, payload)
-                action_msg = 'Utworzono nowy projekt'
-            new_id = result['id']
-            st.session_state['project_name'] = project_name.strip() or 'Mój projekt pasmowy'
-            st.session_state.pop('github_projects', None)
-            st.success(f'{action_msg}. ID Gista: {new_id}. Odśwież listę projektów, aby zobaczyć aktualny wpis.')
-            st.code(new_id)
-        except Exception as exc:
-            st.error(str(exc))
-
-st.info('Uwaga: Zapisując nowy projekt nadaj mu nową nazwę w zakładce " Projekt: zapisz / wczytaj ustawienia i dane" u góry strony.')
+if __name__ == '__main__':
+    main()
