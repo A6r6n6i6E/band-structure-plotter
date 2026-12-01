@@ -267,7 +267,7 @@ def default_panel_config(name, order):
         'base_alpha': 1.0, 'base_style': '-', 'base_label': 'noSOC',
         'soc_color': '#D62728', 'soc_line_width': 0.8,
         'soc_alpha': 1.0, 'soc_style': '--', 'soc_label': 'SOC',
-        'dos_base_title': 'DOS noSOC', 'dos_soc_title': 'DOS SOC', 'dos_single_title': 'DOS',
+        'dos_base_title': 'noSOC', 'dos_soc_title': 'SOC', 'dos_single_title': 'DOS',
         'dos_base': [], 'dos_soc': [],
     }
 
