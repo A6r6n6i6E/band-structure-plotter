@@ -870,8 +870,8 @@ def make_figure(panel_records, settings):
                 if dos_count:
                     if dos_count == 2:
                         dos_plots = [
-                            ([(curve, 'base') for curve in dos_lists[0]], panel.get('dos_base_title', 'DOS noSOC')),
-                            ([(curve, 'soc') for curve in dos_lists[1]], panel.get('dos_soc_title', 'DOS SOC')),
+                            ([(curve, 'base') for curve in dos_lists[0]], panel.get('dos_base_title', 'noSOC')),
+                            ([(curve, 'soc') for curve in dos_lists[1]], panel.get('dos_soc_title', 'SOC')),
                         ]
                     else:
                         selected_curves = []
