@@ -213,6 +213,7 @@ def decode_sources(encoded):
     return decoded
 
 import copy
+import gc
 import gzip
 import hashlib
 import io
@@ -452,12 +453,10 @@ def _load_chunked_gist(manifest, file_infos, token):
     return read_project_json(raw)
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
 def cached_bands(raw):
     return parse_gnu_bytes(raw)
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
 def cached_dos(raw):
     return parse_dos_bytes(raw)
 
@@ -1059,7 +1058,7 @@ def wide_table(data):
 
 def show_figure_preview(figure):
     buffer = io.BytesIO()
-    figure.savefig(buffer, format='png', dpi=120, bbox_inches='tight', facecolor='white')
+    figure.savefig(buffer, format='png', dpi=85, bbox_inches='tight', facecolor='white')
     width = inspect.signature(st.image).parameters.get('width')
     kwargs = {'width': 'stretch'} if width and isinstance(width.default, str) else {'use_column_width': True}
     st.image(buffer.getvalue(), **kwargs)
@@ -1516,66 +1515,110 @@ def panel_controls(doc):
     ])
 
 
-def export_controls(fig, project, settings):
+def _document_signature(doc):
+    """Lightweight fingerprint without embedding the uploaded files in a giant JSON."""
+    digest = hashlib.sha256()
+    metadata = {'name': doc['name'], 'global': doc['global'], 'panels': doc['panels']}
+    digest.update(json.dumps(metadata, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8'))
+    for key in SOURCE_KEYS:
+        for name, raw in sorted(doc[key].items()):
+            digest.update(key.encode('utf-8'))
+            digest.update(name.encode('utf-8'))
+            digest.update(hashlib.sha256(raw).digest())
+    return digest.hexdigest()
+
+
+def export_controls(fig, doc, settings):
     st.subheader('4. Eksport wykresu')
-    signature = hashlib.sha256(serialize_project(project)).hexdigest()
+    signature = _document_signature(doc)
     if st.session_state.get('_bp_exports', {}).get('signature') != signature:
         st.session_state.pop('_bp_exports', None)
-    st.caption('Przygotuj pliki po zakończeniu edycji. PDF i SVG zachowują linie wektorowe.')
-    if st.button('Przygotuj PNG / PDF / SVG', key='prepare_exports'):
+    st.caption('Dla oszczędności RAM przygotowywany jest jeden format naraz. PDF i SVG są wektorowe.')
+    fmt = st.selectbox('Format eksportu', ['pdf', 'svg', 'png'],
+                       format_func=str.upper, key='export_format')
+    if st.button('Przygotuj wybrany format', key='prepare_exports'):
         try:
-            payloads = {}
-            with st.spinner('Przygotowanie plików…'):
-                for fmt in ('png', 'pdf', 'svg'):
-                    if fmt == 'png' and settings['fig_w'] * settings['fig_h'] * settings['dpi'] ** 2 > 40_000_000:
-                        st.warning('PNG przekroczyłby 40 mln pikseli. Zmniejsz DPI lub rozmiar figury. PDF i SVG są dostępne.')
-                        continue
-                    buffer = io.BytesIO()
-                    fig.savefig(buffer, format=fmt, dpi=settings['dpi'], bbox_inches='tight', facecolor='white')
-                    payloads[fmt] = buffer.getvalue()
-            st.session_state['_bp_exports'] = {'signature': signature, 'files': payloads}
+            if fmt == 'png' and settings['fig_w'] * settings['fig_h'] * settings['dpi'] ** 2 > 24_000_000:
+                raise ValueError('PNG przekroczyłby 24 mln pikseli. Zmniejsz DPI lub rozmiar figury.')
+            st.session_state.pop('_bp_exports', None)
+            with st.spinner('Przygotowanie pliku…'):
+                buffer = io.BytesIO()
+                fig.savefig(buffer, format=fmt, dpi=settings['dpi'], bbox_inches='tight', facecolor='white')
+                payload = buffer.getvalue()
+                buffer.close()
+            st.session_state['_bp_exports'] = {'signature': signature, 'format': fmt, 'data': payload}
+            del payload
+            gc.collect()
         except Exception as exc:
             st.error('Nie udało się przygotować eksportu: ' + str(exc))
-    exports = st.session_state.get('_bp_exports', {}).get('files', {})
-    containers = st.columns(3)
-    for container, fmt, mime in zip(containers, ['png', 'pdf', 'svg'], ['image/png', 'application/pdf', 'image/svg+xml']):
-        if fmt in exports:
-            container.download_button('Pobierz ' + fmt.upper(), exports[fmt],
-                                      file_name='band_structures_dos.' + fmt, mime=mime, key='download_' + fmt)
+    result = st.session_state.get('_bp_exports', {})
+    if result.get('signature') == signature and result.get('data'):
+        chosen = result['format']
+        mime = {'png': 'image/png', 'pdf': 'application/pdf', 'svg': 'image/svg+xml'}[chosen]
+        st.download_button('Pobierz ' + chosen.upper(), result['data'],
+                           file_name='band_structures_dos.' + chosen, mime=mime,
+                           key='download_' + chosen)
 
 
-def save_controls(doc, project, token):
+def save_controls(doc, token):
     st.subheader('5. Zapis projektu')
-    a, b = st.columns(2)
-    with a:
-        st.download_button('Pobierz projekt JSON', serialize_project(project),
-                           file_name=PROJECT_FILENAME, mime='application/json', key='download_project')
-        st.caption('Kopia zawiera pasma, DOS oraz ustawienia wszystkich zestawów.')
-    with b:
-        if st.button('Zapisz jako nowy projekt na GitHub', disabled=not token, key='save_new'):
-            try:
-                with st.spinner('Tworzenie nowego projektu…'):
+    st.caption('Duże pliki projektu są przygotowywane dopiero po kliknięciu przycisku, '
+               'aby nie zajmowały pamięci przy każdym odświeżeniu.')
+    signature = _document_signature(doc)
+    snapshot = st.session_state.get('_bp_project_download', {})
+    if snapshot.get('signature') != signature:
+        st.session_state.pop('_bp_project_download', None)
+    if st.button('Przygotuj kopię projektu JSON', key='prepare_project_json'):
+        try:
+            with st.spinner('Tworzenie kopii projektu…'):
+                project = project_from_document(doc)
+                content = serialize_project(project)
+                del project
+                st.session_state['_bp_project_download'] = {'signature': signature, 'bytes': content}
+                del content
+                gc.collect()
+        except Exception as exc:
+            st.error('Nie udało się przygotować JSON: ' + str(exc))
+    snapshot = st.session_state.get('_bp_project_download', {})
+    if snapshot.get('signature') == signature and snapshot.get('bytes'):
+        st.download_button('Pobierz projekt JSON', snapshot['bytes'], file_name=PROJECT_FILENAME,
+                           mime='application/json', key='download_project')
+    st.caption('Kopia JSON zawiera wszystkie pasma, DOS oraz ustawienia zestawów.')
+    if st.button('Zapisz jako nowy projekt na GitHub', disabled=not token, key='save_new'):
+        try:
+            with st.spinner('Tworzenie nowego projektu…'):
+                project = project_from_document(doc)
+                try:
                     result = save_gist_project(project, token)
+                finally:
+                    del project
+                    gc.collect()
+            st.session_state['_bp_loaded_gist'] = result
+            st.session_state.pop('_bp_gist_list', None)
+            st.success(f'Utworzono nowy Gist: {result["id"]}.')
+            st.code(result['id'], language=None)
+        except Exception as exc:
+            st.error(str(exc))
+    loaded = st.session_state.get('_bp_loaded_gist')
+    if loaded:
+        same_name = gist_name(loaded) == doc['name'].strip()
+        st.caption(f'Wczytany / ostatnio utworzony projekt: {gist_name(loaded)} · {loaded["id"][:8]}…')
+        if not same_name:
+            st.caption('Nazwa została zmieniona. Użyj „Zapisz jako nowy projekt”, aby zachować poprzednią wersję.')
+        if st.button('Zapisz zmiany w tym projekcie', disabled=not token or not same_name, key='save_existing'):
+            try:
+                with st.spinner('Aktualizacja projektu na GitHub…'):
+                    project = project_from_document(doc)
+                    try:
+                        result = save_gist_project(project, token, loaded['id'])
+                    finally:
+                        del project
+                        gc.collect()
                 st.session_state['_bp_loaded_gist'] = result
                 st.session_state.pop('_bp_gist_list', None)
-                st.success(f'Utworzono nowy Gist: {result["id"]}.')
-                st.code(result['id'], language=None)
+                st.success(f'Zaktualizowano projekt: {doc["name"]}.')
             except Exception as exc:
                 st.error(str(exc))
-        loaded = st.session_state.get('_bp_loaded_gist')
-        if loaded:
-            same_name = gist_name(loaded) == doc['name'].strip()
-            st.caption(f'Wczytany / ostatnio utworzony projekt: {gist_name(loaded)} · {loaded["id"][:8]}…')
-            if not same_name:
-                st.caption('Nazwa została zmieniona. Użyj „Zapisz jako nowy projekt”, aby zachować poprzednią wersję.')
-            if st.button('Zapisz zmiany w tym projekcie', disabled=not token or not same_name, key='save_existing'):
-                try:
-                    result = save_gist_project(project, token, loaded['id'])
-                    st.session_state['_bp_loaded_gist'] = result
-                    st.session_state.pop('_bp_gist_list', None)
-                    st.success(f'Zaktualizowano projekt: {doc["name"]}.')
-                except Exception as exc:
-                    st.error(str(exc))
 
 
 def main():
@@ -1605,7 +1648,6 @@ def main():
     if not doc['name'].strip():
         st.error('Wpisz nazwę projektu w sekcji zapisu u góry strony.')
         return
-    project = project_from_document(doc)
     st.subheader('3. Podgląd')
     figure = None
     try:
@@ -1613,14 +1655,15 @@ def main():
         records = make_panel_records(doc)
         figure = make_figure(records, settings)
         show_figure_preview(figure)
-        export_controls(figure, project, settings)
+        export_controls(figure, doc, settings)
     except Exception as exc:
         st.error('Nie można narysować figury: ' + str(exc))
         st.caption('Sprawdź zakresy osi, wybrane kolumny i składnię napisów MathText.')
     finally:
         if figure is not None:
             plt.close(figure)
-    save_controls(doc, project, token)
+            gc.collect()
+    save_controls(doc, token)
     st.info(FOOTER)
 
 
