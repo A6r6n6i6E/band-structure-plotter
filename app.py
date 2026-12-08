@@ -213,6 +213,7 @@ def decode_sources(encoded):
     return decoded
 
 import copy
+import gc
 import gzip
 import hashlib
 import io
@@ -230,6 +231,11 @@ LINE_STYLES = {'ciągła': '-', 'przerywana': '--', 'kropkowana': ':', 'kreska-k
 FONTS = ['DejaVu Sans', 'DejaVu Serif', 'STIXGeneral', 'sans-serif', 'serif']
 LEGEND_LOCS = ['best', 'upper right', 'upper left', 'lower left', 'lower right', 'lower center', 'upper center']
 MAX_PROJECT_BYTES = 200 * 1024 * 1024
+GIST_PART_CHARS = 500_000  # Bezpiecznie ponizej limitu 1 MB na plik API Gist.
+GIST_PART_PREFIX = 'bandplot_data_part_'
+GIST_PART_SUFFIX = '.txt'
+GIST_CHUNK_ENCODING = 'bandplot-gzip-chunks-v1'
+MAX_GIST_PARTS = 500
 FOOTER = 'Uwaga: Zapisując nowy projekt nadaj mu nową nazwę w zakładce " Projekt: zapisz / wczytaj ustawienia i dane" u góry strony.'
 
 
@@ -254,7 +260,7 @@ def default_global_config():
         'single_dos_source': 'both',
         'band_width_ratio': 3.0, 'dos_width_ratio': 1.2, 'inner_wspace': 0.16,
         'dos_xlabel': 'DOS (states/eV)', 'dos_auto_xlim': True,
-        'dos_common_xlim': True, 'dos_xmin': 0.0, 'dos_xmax': 10.0,
+        'dos_common_xlim': True, 'dos_all_groups_xlim': True, 'dos_xmin': 0.0, 'dos_xmax': 10.0,
         'dos_legend': True, 'dos_fill': False, 'dos_fill_alpha': 0.10,
     }
 
@@ -348,24 +354,266 @@ def read_project_json(raw):
 
 
 def serialize_project(project, for_gist=False):
+    """Export portable JSON, or legacy compressed JSON for small Gists."""
     raw = json.dumps(project, ensure_ascii=False, allow_nan=False, indent=2).encode('utf-8')
+    if len(raw) > MAX_PROJECT_BYTES:
+        raise ValueError('Projekt przekracza maksymalny rozmiar 200 MB. Podziel go na mniejsze projekty.')
     if for_gist and len(raw) > 700_000:
-        # Preserve numeric files exactly while keeping large Gists readable via raw_url.
         raw = json.dumps({'_encoding': 'bandplot-gzip-base64-v1',
                           'sha256': hashlib.sha256(raw).hexdigest(),
                           'data': base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii')},
                          ensure_ascii=False).encode('utf-8')
-    if for_gist and len(raw) > 9_000_000:
-        raise ValueError('Projekt jest zbyt duży dla odczytu Gist przez raw_url. Zapisz kopię JSON lub podziel projekt.')
     return raw
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
+def gist_project_files(project):
+    """Build Gist files. Large projects have a small JSON manifest and text chunks.
+
+    Gist API accepts *text* file contents, hence the Base64 transport. The
+    compressed bytes and original JSON are verified when restoring.
+    """
+    raw = json.dumps(project, ensure_ascii=False, allow_nan=False, indent=2).encode('utf-8')
+    if len(raw) > MAX_PROJECT_BYTES:
+        raise ValueError('Projekt przekracza maksymalny rozmiar 200 MB. Podziel go na mniejsze projekty.')
+    if len(raw) <= 700_000:
+        return {PROJECT_FILENAME: {'content': raw.decode('utf-8')}}
+    compressed = gzip.compress(raw, mtime=0)
+    encoded = base64.b64encode(compressed).decode('ascii')
+    # Small compressed projects preserve the legacy single-file representation.
+    if len(encoded) <= GIST_PART_CHARS:
+        envelope = {'_encoding': 'bandplot-gzip-base64-v1',
+                    'sha256': hashlib.sha256(raw).hexdigest(), 'data': encoded}
+        return {PROJECT_FILENAME: {'content': json.dumps(envelope, ensure_ascii=False)}}
+    chunks = [encoded[i:i + GIST_PART_CHARS]
+              for i in range(0, len(encoded), GIST_PART_CHARS)]
+    if len(chunks) > MAX_GIST_PARTS:
+        raise ValueError('Projekt ma zbyt wiele części dla GitHub Gist. Podziel go na mniejsze projekty.')
+    filenames = [f'{GIST_PART_PREFIX}{i:04d}{GIST_PART_SUFFIX}' for i in range(1, len(chunks) + 1)]
+    manifest = {
+        '_encoding': GIST_CHUNK_ENCODING,
+        'name': str(project.get('name', 'Projekt')),
+        'sha256': hashlib.sha256(raw).hexdigest(),
+        'compressed_sha256': hashlib.sha256(compressed).hexdigest(),
+        'raw_size': len(raw),
+        'compressed_size': len(compressed),
+        'parts': filenames,
+    }
+    files = {PROJECT_FILENAME: {'content': json.dumps(manifest, ensure_ascii=False, indent=2)}}
+    files.update({filename: {'content': part} for filename, part in zip(filenames, chunks)})
+    return files
+
+
+def _get_gist_file_text(file_info, token):
+    """Read a complete Gist file, fetching raw_url when API returns a snippet."""
+    if not isinstance(file_info, dict):
+        raise ValueError('GitHub nie zwrócił informacji o wymaganym pliku projektu.')
+    content = file_info.get('content')
+    if file_info.get('truncated') or content is None:
+        url = file_info.get('raw_url')
+        if not url:
+            raise ValueError('Plik projektu jest ucięty i nie ma adresu raw_url.')
+        return github_request('GET', url, token)
+    return content
+
+
+def _load_chunked_gist(manifest, file_infos, token):
+    names = manifest.get('parts')
+    if (not isinstance(names, list) or not names or len(names) > MAX_GIST_PARTS or
+            len(names) != len(set(names))):
+        raise ValueError('Lista części projektu jest niepoprawna.')
+    pattern = re.compile(r'^' + re.escape(GIST_PART_PREFIX) + r'[0-9]{4}' +
+                         re.escape(GIST_PART_SUFFIX) + r'$')
+    if any(not isinstance(name, str) or not pattern.fullmatch(name) for name in names):
+        raise ValueError('Projekt zawiera niepoprawne nazwy części.')
+    if (not isinstance(manifest.get('raw_size'), int) or
+            manifest['raw_size'] < 0 or manifest['raw_size'] > MAX_PROJECT_BYTES or
+            not isinstance(manifest.get('compressed_size'), int) or
+            manifest['compressed_size'] < 0 or manifest['compressed_size'] > MAX_PROJECT_BYTES):
+        raise ValueError('Projekt ma niepoprawny lub zbyt duży rozmiar.')
+    chunks = []
+    for number, name in enumerate(names, 1):
+        if name not in file_infos:
+            raise ValueError(f'Projekt jest niekompletny: brak części {number}/{len(names)} ({name}).')
+        chunks.append(_get_gist_file_text(file_infos[name], token).strip())
+    try:
+        compressed = base64.b64decode(''.join(chunks), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError('Części projektu mają uszkodzone kodowanie Base64.') from exc
+    if (len(compressed) != manifest['compressed_size'] or
+            hashlib.sha256(compressed).hexdigest() != manifest.get('compressed_sha256')):
+        raise ValueError('Części Gista są niekompletne lub zmienione (niezgodna suma SHA-256).')
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+            raw = stream.read(MAX_PROJECT_BYTES + 1)
+    except (OSError, EOFError) as exc:
+        raise ValueError('Nie można rozpakować części projektu GZIP.') from exc
+    if (len(raw) != manifest['raw_size'] or len(raw) > MAX_PROJECT_BYTES or
+            hashlib.sha256(raw).hexdigest() != manifest.get('sha256')):
+        raise ValueError('Dane projektu nie zgadzają się z sumą SHA-256.')
+    return read_project_json(raw)
+
+
+def _band_clip_segments(band, low, high):
+    """Clip a polyline to [low, high] without joining disconnected intervals."""
+    result, current = [], []
+    for first, last in zip(band[:-1], band[1:]):
+        x0, e0 = (float(first[0]), float(first[1]))
+        x1, e1 = (float(last[0]), float(last[1]))
+        delta = e1 - e0
+        if delta == 0:
+            if low <= e0 <= high:
+                endpoints = [(x0, e0), (x1, e1)]
+            else:
+                endpoints = []
+        else:
+            start = max(0.0, min((low-e0)/delta, (high-e0)/delta))
+            end = min(1.0, max((low-e0)/delta, (high-e0)/delta))
+            endpoints = ([(x0 + start*(x1-x0), e0 + start*delta),
+                          (x0 + end*(x1-x0), e0 + end*delta)]
+                         if start <= end and end-start > 1e-12 else [])
+        if endpoints:
+            if current and abs(current[-1][0] - endpoints[0][0]) > 1e-9:
+                if len(current) >= 2:
+                    result.append(current)
+                current = []
+            for point in endpoints:
+                if not current or abs(current[-1][0]-point[0]) > 1e-10:
+                    current.append(point)
+        elif current:
+            if len(current) >= 2:
+                result.append(current)
+            current = []
+    if len(current) >= 2:
+        result.append(current)
+    return result
+
+
+def _source_x_limits(raw, bands=None):
+    header = re.search(rb'^# bandplot-xrange: ([^\s]+) ([^\s]+)', raw, re.MULTILINE)
+    if header:
+        return (float(header.group(1)), float(header.group(2)))
+    if bands is None:
+        bands = parse_gnu_bytes(raw)
+    return (min(float(band[:, 0].min()) for band in bands),
+            max(float(band[:, 0].max()) for band in bands))
+
+
+def crop_band_file(raw, windows):
+    """Keep only band segments falling in any requested *raw-energy* window."""
+    blocks = []
+    bands = parse_gnu_bytes(raw)
+    old_limits = _source_x_limits(raw, bands)
+    # Combine overlapping Eref windows: never duplicate bands shared by panels.
+    merged = []
+    for lo, hi in sorted(set(windows)):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+    for band in bands:
+        for lo, hi in merged:
+            blocks.extend(_band_clip_segments(band, lo, hi))
+    if not blocks:
+        return raw, False
+    text = (f'# bandplot-xrange: {old_limits[0]:.16g} {old_limits[1]:.16g}\n' +
+            ''.join(''.join(f'{x:.12g} {energy:.12g}\n' for x, energy in block) + '\n'
+                    for block in blocks))
+    return text.encode('utf-8'), True
+
+
+def crop_dos_file(raw, column_windows):
+    """Keep rows in selected energy windows, plus adjacent rows for continuity.
+
+    All original DOS columns are kept unchanged. This works for unsorted energy data.
+    """
+    parsed = parse_dos_bytes(raw)
+    matrix = parsed['data']
+    keep = np.zeros(len(matrix), dtype=bool)
+    for col, low, high in column_windows:
+        if col < 0 or col >= matrix.shape[1]:
+            raise ValueError('Niepoprawna kolumna energii DOS.')
+        in_window = (matrix[:, col] >= low) & (matrix[:, col] <= high)
+        keep |= in_window
+        if len(keep) > 1:
+            keep[1:] |= in_window[:-1]
+            keep[:-1] |= in_window[1:]
+    if not np.any(keep):
+        return raw, False
+    rows = matrix[keep]
+    text = ''.join(' '.join(f'{number:.15g}' for number in row) + '\n' for row in rows)
+    return text.encode('utf-8'), True
+
+
+def trim_document_sources(doc, low, high):
+    """Construct an atomic replacement, using Eref of every referencing panel."""
+    if not (np.isfinite(low) and np.isfinite(high) and low < high):
+        raise ValueError('Podaj poprawny przedział energii.')
+    updates, info = {}, []
+    for key in SOURCE_KEYS:
+        for name, raw in doc[key].items():
+            windows = []
+            if key == 'base_files':
+                windows = [(low + p['energy_ref_base'], high + p['energy_ref_base'])
+                           for p in doc['panels'] if p['base_name'] == name]
+            elif key == 'soc_files':
+                windows = [(low + p['energy_ref_soc'], high + p['energy_ref_soc'])
+                           for p in doc['panels'] if p['soc_name'] == name]
+            else:
+                channel = 'base' if key == 'dos_base_files' else 'soc'
+                for panel in doc['panels']:
+                    for cfg in panel['dos_' + channel]:
+                        if cfg['file'] == name:
+                            ref = (panel['energy_ref_' + channel] if cfg.get('reference_mode', 'bands') == 'bands'
+                                   else cfg.get('energy_ref', 0.0))
+                            windows.append((int(cfg.get('energy_column', 0)), low + ref, high + ref))
+            if not windows:  # Source not assigned to a panel: keep it unchanged.
+                continue
+            if key in ('base_files', 'soc_files'):
+                new_raw, valid = crop_band_file(raw, windows)
+            else:
+                new_raw, valid = crop_dos_file(raw, windows)
+            if not valid:
+                info.append(f'{name}: poza zakresem, pozostawiono oryginał')
+                continue
+            if len(new_raw) < len(raw):
+                updates[(key, name)] = new_raw
+    before = sum(len(raw) for key in SOURCE_KEYS for raw in doc[key].values())
+    for (key, name), raw in updates.items():
+        doc[key][name] = raw
+    after = sum(len(raw) for key in SOURCE_KEYS for raw in doc[key].values())
+    return len(updates), before, after, info
+
+
+def delete_sources(doc, key, names):
+    """Remove files and detach every corresponding SOC/DOS reference."""
+    if key not in SOURCE_KEYS:
+        raise ValueError('Nieprawidłowa grupa plików.')
+    removed = set(names) & set(doc[key])
+    if not removed:
+        return 0
+    for name in removed:
+        del doc[key][name]
+    if key == 'base_files':
+        doc['panels'] = [p for p in doc['panels'] if p['base_name'] not in removed]
+        for order, panel in enumerate(sorted(doc['panels'], key=lambda p: p['order']), 1):
+            panel['order'] = order
+        doc['global']['ncols'] = min(max(1, doc['global']['ncols']), max(1, len(doc['panels'])))
+    elif key == 'soc_files':
+        for panel in doc['panels']:
+            if panel['soc_name'] in removed:
+                panel['soc_name'] = ''
+    else:
+        channel = 'base' if key == 'dos_base_files' else 'soc'
+        for panel in doc['panels']:
+            panel['dos_' + channel] = [cfg for cfg in panel['dos_' + channel]
+                                     if cfg['file'] not in removed]
+    return len(removed)
+
+
 def cached_bands(raw):
     return parse_gnu_bytes(raw)
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
 def cached_dos(raw):
     return parse_dos_bytes(raw)
 
@@ -498,10 +746,15 @@ def make_panel_records(doc):
     soc = {name: cached_bands(raw) for name, raw in doc['soc_files'].items()}
     dos = {channel: {name: cached_dos(raw) for name, raw in doc['dos_' + channel + '_files'].items()}
            for channel in ('base', 'soc')}
+    limits = {channel: {name: _source_x_limits(raw, base[name] if channel == 'base' else soc[name])
+                        for name, raw in doc['base_files' if channel == 'base' else 'soc_files'].items()}
+              for channel in ('base', 'soc')}
     records = []
     for p in sorted(doc['panels'], key=lambda x: x['order']):
         records.append({'config': p, 'base_bands': base[p['base_name']],
                         'soc_bands': soc.get(p['soc_name']),
+                        'xlim_base': limits['base'][p['base_name']],
+                        'xlim_soc': limits['soc'].get(p['soc_name']),
                         **{'dos_' + ch: build_dos_curves(p['dos_' + ch], dos[ch], p['energy_ref_' + ch], ch)
                            for ch in ('base', 'soc')}})
     return records
@@ -560,23 +813,29 @@ def clean_gist_id(value):
 def load_project_from_gist(gist_id, token):
     gist_id = clean_gist_id(gist_id)
     data = gist_api('GET', f'https://api.github.com/gists/{gist_id}', token)
-    info = data.get('files', {}).get(PROJECT_FILENAME)
+    file_infos = data.get('files', {})
+    info = file_infos.get(PROJECT_FILENAME)
     if not info:
         raise ValueError(f'Gist nie zawiera pliku {PROJECT_FILENAME}.')
-    content = info.get('content')
-    raw_url = info.get('raw_url')
-    fetched_raw = False
-    if info.get('truncated') or not content:
-        if not raw_url:
-            raise ValueError('GitHub zwrócił uciętą zawartość bez raw_url.')
-        content = github_request('GET', raw_url, token)
-        fetched_raw = True
+    content = _get_gist_file_text(info, token)
     try:
-        project = read_project_json(content)
-    except (ValueError, KeyError) as exc:
-        if not raw_url or fetched_raw:
-            raise ValueError('Plik projektu jest niekompletny lub uszkodzony. ' + str(exc)) from exc
-        project = read_project_json(github_request('GET', raw_url, token))
+        value = json.loads(content)
+    except json.JSONDecodeError:
+        # GitHub sometimes returns shortened file content despite no truncated flag.
+        if not info.get('raw_url'):
+            raise ValueError('Niepoprawny JSON projektu i brak raw_url do ponownego odczytu.')
+        content = github_request('GET', info['raw_url'], token)
+        value = read_project_json(content)
+    if isinstance(value, dict) and value.get('_encoding') == GIST_CHUNK_ENCODING:
+        project = _load_chunked_gist(value, file_infos, token)
+    else:
+        # Handles older plain JSON and gzip-base64 envelope files.
+        try:
+            project = read_project_json(content)
+        except (ValueError, KeyError) as exc:
+            if not info.get('raw_url'):
+                raise
+            project = read_project_json(github_request('GET', info['raw_url'], token))
     return project, data
 
 
@@ -605,13 +864,21 @@ def gist_name(data):
 def save_gist_project(project, token, target_id=None):
     if not token:
         raise ValueError('Podaj token GitHub lub ustaw GITHUB_TOKEN w Streamlit Secrets.')
-    payload = {'description': 'Band Structure Plotter | ' + project['name'],
-               'files': {PROJECT_FILENAME: {'content': serialize_project(project, for_gist=True).decode('utf-8')}}}
+    files = gist_project_files(project)
+    payload = {'description': 'Band Structure Plotter | ' + project['name'], 'files': files}
     if target_id is None:
         payload['public'] = False
         return gist_api('POST', 'https://api.github.com/gists', token, payload)
     target_id = clean_gist_id(target_id)
-    return gist_api('PATCH', f'https://api.github.com/gists/{target_id}', token, payload)
+    url = f'https://api.github.com/gists/{target_id}'
+    # Remove obsolete chunks after overwriting a project with a smaller version.
+    previous = gist_api('GET', url, token)
+    previous_files = previous.get('files', {})
+    for name in previous_files:
+        if name.startswith(GIST_PART_PREFIX) and name.endswith(GIST_PART_SUFFIX) and name not in files:
+            files[name] = None  # GitHub Gist PATCH: null deletes a file.
+    return gist_api('PATCH', url, token, payload)
+
 
 import math
 
@@ -737,6 +1004,15 @@ def make_figure(panel_records, settings):
         'pdf.fonttype': 42, 'ps.fonttype': 42,
         'axes.unicode_minus': True, 'axes.facecolor': 'white',
     }
+    global_dos_xlim = None
+    if dos_count and settings.get('dos_auto_xlim', True) and settings.get('dos_all_groups_xlim', False):
+        all_curves = []
+        for rec in panel_records:
+            if dos_count == 2 or single_source in ('both', 'base'):
+                all_curves.extend(rec.get('dos_base') or [])
+            if dos_count == 2 or single_source in ('both', 'soc'):
+                all_curves.extend(rec.get('dos_soc') or [])
+        global_dos_xlim = _automatic_dos_xlim(all_curves, ymin, ymax)
     with mpl.rc_context(rc):
         fig = plt.figure(figsize=(float(settings['fig_w']), float(settings['fig_h'])))
         try:
@@ -822,7 +1098,7 @@ def make_figure(panel_records, settings):
                     valid_x = all_x[np.isfinite(all_x)]
                     if not valid_x.size:
                         continue
-                    xlo, xhi = float(valid_x.min()), float(valid_x.max())
+                    xlo, xhi = record.get('xlim_' + channel) or (float(valid_x.min()), float(valid_x.max()))
                     raw_x_limits.append((xlo, xhi))
                     width = float(panel.get(f'{channel}_line_width', 0.8))
                     color = panel.get(f'{channel}_color', default_color)
@@ -887,6 +1163,8 @@ def make_figure(panel_records, settings):
                         shared_dos_limits = (float(settings.get('dos_xmin', 0)), float(settings.get('dos_xmax', 10)))
                         if shared_dos_limits[0] >= shared_dos_limits[1]:
                             raise ValueError('Dolna granica osi DOS musi być mniejsza od górnej.')
+                    elif global_dos_xlim is not None:
+                        shared_dos_limits = global_dos_xlim
                     elif settings.get('dos_common_xlim', False):
                         shared_dos_limits = _automatic_dos_xlim(visible_curves, ymin, ymax)
                     else:
@@ -916,7 +1194,11 @@ def make_figure(panel_records, settings):
                         _ = dos_ax.set_xlim(*limits)
                         dos_ax.tick_params(axis='y', labelleft=False)
                         # Prune touching outer tick labels at narrow adjacent panels.
-                        dos_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, prune='upper'))
+                        if not settings.get('dos_auto_xlim', True):
+                            # Exact same labelled 0,25,50 for manual range 0..50.
+                            _ = dos_ax.set_xticks(np.linspace(limits[0], limits[1], 3))
+                        else:
+                            dos_ax.xaxis.set_major_locator(MaxNLocator(nbins=3, prune='upper'))
                         _ = dos_ax.set_title(mathtext_label(title), fontsize=title_size, pad=label_pad)
                         if not curves:
                             _ = dos_ax.text(
@@ -953,7 +1235,7 @@ def wide_table(data):
 
 def show_figure_preview(figure):
     buffer = io.BytesIO()
-    figure.savefig(buffer, format='png', dpi=120, bbox_inches='tight', facecolor='white')
+    figure.savefig(buffer, format='png', dpi=85, bbox_inches='tight', facecolor='white')
     width = inspect.signature(st.image).parameters.get('width')
     kwargs = {'width': 'stretch'} if width and isinstance(width.default, str) else {'use_column_width': True}
     st.image(buffer.getvalue(), **kwargs)
@@ -1049,6 +1331,9 @@ def sidebar_controls(g, count):
             _check('Automatyczny zakres DOS', 'dos_auto_xlim', g, scope)
             _check('Jednakowy zakres DOS noSOC i SOC', 'dos_common_xlim', g, scope,
                    'Przy dwóch panelach i automatycznej skali dopasowuje je do wspólnego zakresu.')
+            _check('Wspólna automatyczna skala DOS dla wszystkich zestawów', 'dos_all_groups_xlim', g, scope,
+                   'Ujednolica osie DOS także między różnymi materiałami. Działa przy automatycznym zakresie.')
+            st.caption('Aby wymusić dokładnie 0, 25, 50 na każdym DOS: odznacz automatyczny zakres i ustaw DOS min = 0, DOS max = 50.')
             _number('DOS min', 'dos_xmin', g, scope, disabled=g['dos_auto_xlim'])
             _number('DOS max', 'dos_xmax', g, scope, disabled=g['dos_auto_xlim'])
             _number('Względna szerokość pasm', 'band_width_ratio', g, scope, 0.1, 10.0)
@@ -1356,6 +1641,20 @@ def upload_controls(doc):
                 st.caption('Dostępne: ' + ', '.join(doc[key]))
     if changed:
         st.session_state.pop('_bp_exports', None)
+    with st.expander('Usuń wgrane pliki', expanded=False):
+        st.caption('Usunięcie pliku SOC lub DOS odłącza go od wszystkich zestawów. Usunięcie pliku pasm noSOC usuwa także jego panel.')
+        for source_key, heading in (('base_files', 'Pasma noSOC'), ('soc_files', 'Pasma SOC'),
+                                    ('dos_base_files', 'DOS noSOC'), ('dos_soc_files', 'DOS SOC')):
+            if not doc[source_key]:
+                continue
+            candidates = st.multiselect('Wybierz pliki do usunięcia: ' + heading,
+                                        list(doc[source_key]), key=ui_key('delete', source_key))
+            if st.button('Usuń zaznaczone: ' + heading, disabled=not candidates,
+                         key=ui_key('delete_button', source_key)):
+                amount = delete_sources(doc, source_key, candidates)
+                if amount:
+                    reset_project_widgets()
+                    st.rerun()
     saved = {p['base_name']: p for p in doc['panels']}
     doc['panels'] = [saved.get(name, default_panel_config(name, i + 1))
                      for i, name in enumerate(doc['base_files'])]
@@ -1410,66 +1709,110 @@ def panel_controls(doc):
     ])
 
 
-def export_controls(fig, project, settings):
+def _document_signature(doc):
+    """Lightweight fingerprint without embedding the uploaded files in a giant JSON."""
+    digest = hashlib.sha256()
+    metadata = {'name': doc['name'], 'global': doc['global'], 'panels': doc['panels']}
+    digest.update(json.dumps(metadata, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8'))
+    for key in SOURCE_KEYS:
+        for name, raw in sorted(doc[key].items()):
+            digest.update(key.encode('utf-8'))
+            digest.update(name.encode('utf-8'))
+            digest.update(hashlib.sha256(raw).digest())
+    return digest.hexdigest()
+
+
+def export_controls(fig, doc, settings):
     st.subheader('4. Eksport wykresu')
-    signature = hashlib.sha256(serialize_project(project)).hexdigest()
+    signature = _document_signature(doc)
     if st.session_state.get('_bp_exports', {}).get('signature') != signature:
         st.session_state.pop('_bp_exports', None)
-    st.caption('Przygotuj pliki po zakończeniu edycji. PDF i SVG zachowują linie wektorowe.')
-    if st.button('Przygotuj PNG / PDF / SVG', key='prepare_exports'):
+    st.caption('Dla oszczędności RAM przygotowywany jest jeden format naraz. PDF i SVG są wektorowe.')
+    fmt = st.selectbox('Format eksportu', ['pdf', 'svg', 'png'],
+                       format_func=str.upper, key='export_format')
+    if st.button('Przygotuj wybrany format', key='prepare_exports'):
         try:
-            payloads = {}
-            with st.spinner('Przygotowanie plików…'):
-                for fmt in ('png', 'pdf', 'svg'):
-                    if fmt == 'png' and settings['fig_w'] * settings['fig_h'] * settings['dpi'] ** 2 > 40_000_000:
-                        st.warning('PNG przekroczyłby 40 mln pikseli. Zmniejsz DPI lub rozmiar figury. PDF i SVG są dostępne.')
-                        continue
-                    buffer = io.BytesIO()
-                    fig.savefig(buffer, format=fmt, dpi=settings['dpi'], bbox_inches='tight', facecolor='white')
-                    payloads[fmt] = buffer.getvalue()
-            st.session_state['_bp_exports'] = {'signature': signature, 'files': payloads}
+            if fmt == 'png' and settings['fig_w'] * settings['fig_h'] * settings['dpi'] ** 2 > 24_000_000:
+                raise ValueError('PNG przekroczyłby 24 mln pikseli. Zmniejsz DPI lub rozmiar figury.')
+            st.session_state.pop('_bp_exports', None)
+            with st.spinner('Przygotowanie pliku…'):
+                buffer = io.BytesIO()
+                fig.savefig(buffer, format=fmt, dpi=settings['dpi'], bbox_inches='tight', facecolor='white')
+                payload = buffer.getvalue()
+                buffer.close()
+            st.session_state['_bp_exports'] = {'signature': signature, 'format': fmt, 'data': payload}
+            del payload
+            gc.collect()
         except Exception as exc:
             st.error('Nie udało się przygotować eksportu: ' + str(exc))
-    exports = st.session_state.get('_bp_exports', {}).get('files', {})
-    containers = st.columns(3)
-    for container, fmt, mime in zip(containers, ['png', 'pdf', 'svg'], ['image/png', 'application/pdf', 'image/svg+xml']):
-        if fmt in exports:
-            container.download_button('Pobierz ' + fmt.upper(), exports[fmt],
-                                      file_name='band_structures_dos.' + fmt, mime=mime, key='download_' + fmt)
+    result = st.session_state.get('_bp_exports', {})
+    if result.get('signature') == signature and result.get('data'):
+        chosen = result['format']
+        mime = {'png': 'image/png', 'pdf': 'application/pdf', 'svg': 'image/svg+xml'}[chosen]
+        st.download_button('Pobierz ' + chosen.upper(), result['data'],
+                           file_name='band_structures_dos.' + chosen, mime=mime,
+                           key='download_' + chosen)
 
 
-def save_controls(doc, project, token):
+def save_controls(doc, token):
     st.subheader('5. Zapis projektu')
-    a, b = st.columns(2)
-    with a:
-        st.download_button('Pobierz projekt JSON', serialize_project(project),
-                           file_name=PROJECT_FILENAME, mime='application/json', key='download_project')
-        st.caption('Kopia zawiera pasma, DOS oraz ustawienia wszystkich zestawów.')
-    with b:
-        if st.button('Zapisz jako nowy projekt na GitHub', disabled=not token, key='save_new'):
-            try:
-                with st.spinner('Tworzenie nowego projektu…'):
+    st.caption('Duże pliki projektu są przygotowywane dopiero po kliknięciu przycisku, '
+               'aby nie zajmowały pamięci przy każdym odświeżeniu.')
+    signature = _document_signature(doc)
+    snapshot = st.session_state.get('_bp_project_download', {})
+    if snapshot.get('signature') != signature:
+        st.session_state.pop('_bp_project_download', None)
+    if st.button('Przygotuj kopię projektu JSON', key='prepare_project_json'):
+        try:
+            with st.spinner('Tworzenie kopii projektu…'):
+                project = project_from_document(doc)
+                content = serialize_project(project)
+                del project
+                st.session_state['_bp_project_download'] = {'signature': signature, 'bytes': content}
+                del content
+                gc.collect()
+        except Exception as exc:
+            st.error('Nie udało się przygotować JSON: ' + str(exc))
+    snapshot = st.session_state.get('_bp_project_download', {})
+    if snapshot.get('signature') == signature and snapshot.get('bytes'):
+        st.download_button('Pobierz projekt JSON', snapshot['bytes'], file_name=PROJECT_FILENAME,
+                           mime='application/json', key='download_project')
+    st.caption('Kopia JSON zawiera wszystkie pasma, DOS oraz ustawienia zestawów.')
+    if st.button('Zapisz jako nowy projekt na GitHub', disabled=not token, key='save_new'):
+        try:
+            with st.spinner('Tworzenie nowego projektu…'):
+                project = project_from_document(doc)
+                try:
                     result = save_gist_project(project, token)
+                finally:
+                    del project
+                    gc.collect()
+            st.session_state['_bp_loaded_gist'] = result
+            st.session_state.pop('_bp_gist_list', None)
+            st.success(f'Utworzono nowy Gist: {result["id"]}.')
+            st.code(result['id'], language=None)
+        except Exception as exc:
+            st.error(str(exc))
+    loaded = st.session_state.get('_bp_loaded_gist')
+    if loaded:
+        same_name = gist_name(loaded) == doc['name'].strip()
+        st.caption(f'Wczytany / ostatnio utworzony projekt: {gist_name(loaded)} · {loaded["id"][:8]}…')
+        if not same_name:
+            st.caption('Nazwa została zmieniona. Użyj „Zapisz jako nowy projekt”, aby zachować poprzednią wersję.')
+        if st.button('Zapisz zmiany w tym projekcie', disabled=not token or not same_name, key='save_existing'):
+            try:
+                with st.spinner('Aktualizacja projektu na GitHub…'):
+                    project = project_from_document(doc)
+                    try:
+                        result = save_gist_project(project, token, loaded['id'])
+                    finally:
+                        del project
+                        gc.collect()
                 st.session_state['_bp_loaded_gist'] = result
                 st.session_state.pop('_bp_gist_list', None)
-                st.success(f'Utworzono nowy Gist: {result["id"]}.')
-                st.code(result['id'], language=None)
+                st.success(f'Zaktualizowano projekt: {doc["name"]}.')
             except Exception as exc:
                 st.error(str(exc))
-        loaded = st.session_state.get('_bp_loaded_gist')
-        if loaded:
-            same_name = gist_name(loaded) == doc['name'].strip()
-            st.caption(f'Wczytany / ostatnio utworzony projekt: {gist_name(loaded)} · {loaded["id"][:8]}…')
-            if not same_name:
-                st.caption('Nazwa została zmieniona. Użyj „Zapisz jako nowy projekt”, aby zachować poprzednią wersję.')
-            if st.button('Zapisz zmiany w tym projekcie', disabled=not token or not same_name, key='save_existing'):
-                try:
-                    result = save_gist_project(project, token, loaded['id'])
-                    st.session_state['_bp_loaded_gist'] = result
-                    st.session_state.pop('_bp_gist_list', None)
-                    st.success(f'Zaktualizowano projekt: {doc["name"]}.')
-                except Exception as exc:
-                    st.error(str(exc))
 
 
 def main():
@@ -1496,10 +1839,33 @@ def main():
         return
     sidebar_controls(doc['global'], len(doc['panels']))
     panel_controls(doc)
+    with st.expander('Oszczędzanie pamięci: przytnij pliki źródłowe', expanded=False):
+        st.warning('Ta operacja zastępuje dane w bieżącym projekcie mniejszymi plikami. '
+                   'Nie da się potem przywrócić wyciętych energii bez ponownego wgrania oryginałów lub kopii JSON. '
+                   'Najpierw zapisz kopię oryginalnego projektu.')
+        a, b = st.columns(2)
+        with a:
+            clip_min = st.number_input('Energia od [eV]', value=float(doc['global']['ymin']), key='clip_energy_min')
+        with b:
+            clip_max = st.number_input('Energia do [eV]', value=float(doc['global']['ymax']), key='clip_energy_max')
+        confirm_crop = st.checkbox('Rozumiem, że dane poza zakresem zostaną usunięte z projektu', key='clip_confirm')
+        if st.button('Przytnij dane źródłowe do zakresu energii', disabled=not confirm_crop, key='clip_sources'):
+            try:
+                count_changed, before, after, warnings = trim_document_sources(doc, clip_min, clip_max)
+                st.session_state['_bp_crop_notice'] = (count_changed, before, after, warnings)
+                reset_project_widgets()
+                st.rerun()
+            except Exception as exc:
+                st.error('Nie można przyciąć danych: ' + str(exc))
+    if st.session_state.get('_bp_crop_notice'):
+        changed_files, old_bytes, new_bytes, skipped = st.session_state.pop('_bp_crop_notice')
+        st.success(f'Przycięto {changed_files} plików: {old_bytes / 1024 / 1024:.2f} MB → '
+                   f'{new_bytes / 1024 / 1024:.2f} MB (zmiana rozmiaru danych źródłowych).')
+        for note in skipped:
+            st.warning(note)
     if not doc['name'].strip():
         st.error('Wpisz nazwę projektu w sekcji zapisu u góry strony.')
         return
-    project = project_from_document(doc)
     st.subheader('3. Podgląd')
     figure = None
     try:
@@ -1507,14 +1873,15 @@ def main():
         records = make_panel_records(doc)
         figure = make_figure(records, settings)
         show_figure_preview(figure)
-        export_controls(figure, project, settings)
+        export_controls(figure, doc, settings)
     except Exception as exc:
         st.error('Nie można narysować figury: ' + str(exc))
         st.caption('Sprawdź zakresy osi, wybrane kolumny i składnię napisów MathText.')
     finally:
         if figure is not None:
             plt.close(figure)
-    save_controls(doc, project, token)
+            gc.collect()
+    save_controls(doc, token)
     st.info(FOOTER)
 
 
