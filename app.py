@@ -230,6 +230,11 @@ LINE_STYLES = {'ciągła': '-', 'przerywana': '--', 'kropkowana': ':', 'kreska-k
 FONTS = ['DejaVu Sans', 'DejaVu Serif', 'STIXGeneral', 'sans-serif', 'serif']
 LEGEND_LOCS = ['best', 'upper right', 'upper left', 'lower left', 'lower right', 'lower center', 'upper center']
 MAX_PROJECT_BYTES = 200 * 1024 * 1024
+GIST_PART_CHARS = 500_000  # Bezpiecznie ponizej limitu 1 MB na plik API Gist.
+GIST_PART_PREFIX = 'bandplot_data_part_'
+GIST_PART_SUFFIX = '.txt'
+GIST_CHUNK_ENCODING = 'bandplot-gzip-chunks-v1'
+MAX_GIST_PARTS = 500
 FOOTER = 'Uwaga: Zapisując nowy projekt nadaj mu nową nazwę w zakładce " Projekt: zapisz / wczytaj ustawienia i dane" u góry strony.'
 
 
@@ -348,16 +353,103 @@ def read_project_json(raw):
 
 
 def serialize_project(project, for_gist=False):
+    """Export portable JSON, or legacy compressed JSON for small Gists."""
     raw = json.dumps(project, ensure_ascii=False, allow_nan=False, indent=2).encode('utf-8')
+    if len(raw) > MAX_PROJECT_BYTES:
+        raise ValueError('Projekt przekracza maksymalny rozmiar 200 MB. Podziel go na mniejsze projekty.')
     if for_gist and len(raw) > 700_000:
-        # Preserve numeric files exactly while keeping large Gists readable via raw_url.
         raw = json.dumps({'_encoding': 'bandplot-gzip-base64-v1',
                           'sha256': hashlib.sha256(raw).hexdigest(),
                           'data': base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii')},
                          ensure_ascii=False).encode('utf-8')
-    if for_gist and len(raw) > 9_000_000:
-        raise ValueError('Projekt jest zbyt duży dla odczytu Gist przez raw_url. Zapisz kopię JSON lub podziel projekt.')
     return raw
+
+
+def gist_project_files(project):
+    """Build Gist files. Large projects have a small JSON manifest and text chunks.
+
+    Gist API accepts *text* file contents, hence the Base64 transport. The
+    compressed bytes and original JSON are verified when restoring.
+    """
+    raw = json.dumps(project, ensure_ascii=False, allow_nan=False, indent=2).encode('utf-8')
+    if len(raw) > MAX_PROJECT_BYTES:
+        raise ValueError('Projekt przekracza maksymalny rozmiar 200 MB. Podziel go na mniejsze projekty.')
+    if len(raw) <= 700_000:
+        return {PROJECT_FILENAME: {'content': raw.decode('utf-8')}}
+    compressed = gzip.compress(raw, mtime=0)
+    encoded = base64.b64encode(compressed).decode('ascii')
+    # Small compressed projects preserve the legacy single-file representation.
+    if len(encoded) <= GIST_PART_CHARS:
+        envelope = {'_encoding': 'bandplot-gzip-base64-v1',
+                    'sha256': hashlib.sha256(raw).hexdigest(), 'data': encoded}
+        return {PROJECT_FILENAME: {'content': json.dumps(envelope, ensure_ascii=False)}}
+    chunks = [encoded[i:i + GIST_PART_CHARS]
+              for i in range(0, len(encoded), GIST_PART_CHARS)]
+    if len(chunks) > MAX_GIST_PARTS:
+        raise ValueError('Projekt ma zbyt wiele części dla GitHub Gist. Podziel go na mniejsze projekty.')
+    filenames = [f'{GIST_PART_PREFIX}{i:04d}{GIST_PART_SUFFIX}' for i in range(1, len(chunks) + 1)]
+    manifest = {
+        '_encoding': GIST_CHUNK_ENCODING,
+        'name': str(project.get('name', 'Projekt')),
+        'sha256': hashlib.sha256(raw).hexdigest(),
+        'compressed_sha256': hashlib.sha256(compressed).hexdigest(),
+        'raw_size': len(raw),
+        'compressed_size': len(compressed),
+        'parts': filenames,
+    }
+    files = {PROJECT_FILENAME: {'content': json.dumps(manifest, ensure_ascii=False, indent=2)}}
+    files.update({filename: {'content': part} for filename, part in zip(filenames, chunks)})
+    return files
+
+
+def _get_gist_file_text(file_info, token):
+    """Read a complete Gist file, fetching raw_url when API returns a snippet."""
+    if not isinstance(file_info, dict):
+        raise ValueError('GitHub nie zwrócił informacji o wymaganym pliku projektu.')
+    content = file_info.get('content')
+    if file_info.get('truncated') or content is None:
+        url = file_info.get('raw_url')
+        if not url:
+            raise ValueError('Plik projektu jest ucięty i nie ma adresu raw_url.')
+        return github_request('GET', url, token)
+    return content
+
+
+def _load_chunked_gist(manifest, file_infos, token):
+    names = manifest.get('parts')
+    if (not isinstance(names, list) or not names or len(names) > MAX_GIST_PARTS or
+            len(names) != len(set(names))):
+        raise ValueError('Lista części projektu jest niepoprawna.')
+    pattern = re.compile(r'^' + re.escape(GIST_PART_PREFIX) + r'[0-9]{4}' +
+                         re.escape(GIST_PART_SUFFIX) + r'$')
+    if any(not isinstance(name, str) or not pattern.fullmatch(name) for name in names):
+        raise ValueError('Projekt zawiera niepoprawne nazwy części.')
+    if (not isinstance(manifest.get('raw_size'), int) or
+            manifest['raw_size'] < 0 or manifest['raw_size'] > MAX_PROJECT_BYTES or
+            not isinstance(manifest.get('compressed_size'), int) or
+            manifest['compressed_size'] < 0 or manifest['compressed_size'] > MAX_PROJECT_BYTES):
+        raise ValueError('Projekt ma niepoprawny lub zbyt duży rozmiar.')
+    chunks = []
+    for number, name in enumerate(names, 1):
+        if name not in file_infos:
+            raise ValueError(f'Projekt jest niekompletny: brak części {number}/{len(names)} ({name}).')
+        chunks.append(_get_gist_file_text(file_infos[name], token).strip())
+    try:
+        compressed = base64.b64decode(''.join(chunks), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError('Części projektu mają uszkodzone kodowanie Base64.') from exc
+    if (len(compressed) != manifest['compressed_size'] or
+            hashlib.sha256(compressed).hexdigest() != manifest.get('compressed_sha256')):
+        raise ValueError('Części Gista są niekompletne lub zmienione (niezgodna suma SHA-256).')
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+            raw = stream.read(MAX_PROJECT_BYTES + 1)
+    except (OSError, EOFError) as exc:
+        raise ValueError('Nie można rozpakować części projektu GZIP.') from exc
+    if (len(raw) != manifest['raw_size'] or len(raw) > MAX_PROJECT_BYTES or
+            hashlib.sha256(raw).hexdigest() != manifest.get('sha256')):
+        raise ValueError('Dane projektu nie zgadzają się z sumą SHA-256.')
+    return read_project_json(raw)
 
 
 @st.cache_data(show_spinner=False, max_entries=64)
@@ -560,23 +652,29 @@ def clean_gist_id(value):
 def load_project_from_gist(gist_id, token):
     gist_id = clean_gist_id(gist_id)
     data = gist_api('GET', f'https://api.github.com/gists/{gist_id}', token)
-    info = data.get('files', {}).get(PROJECT_FILENAME)
+    file_infos = data.get('files', {})
+    info = file_infos.get(PROJECT_FILENAME)
     if not info:
         raise ValueError(f'Gist nie zawiera pliku {PROJECT_FILENAME}.')
-    content = info.get('content')
-    raw_url = info.get('raw_url')
-    fetched_raw = False
-    if info.get('truncated') or not content:
-        if not raw_url:
-            raise ValueError('GitHub zwrócił uciętą zawartość bez raw_url.')
-        content = github_request('GET', raw_url, token)
-        fetched_raw = True
+    content = _get_gist_file_text(info, token)
     try:
-        project = read_project_json(content)
-    except (ValueError, KeyError) as exc:
-        if not raw_url or fetched_raw:
-            raise ValueError('Plik projektu jest niekompletny lub uszkodzony. ' + str(exc)) from exc
-        project = read_project_json(github_request('GET', raw_url, token))
+        value = json.loads(content)
+    except json.JSONDecodeError:
+        # GitHub sometimes returns shortened file content despite no truncated flag.
+        if not info.get('raw_url'):
+            raise ValueError('Niepoprawny JSON projektu i brak raw_url do ponownego odczytu.')
+        content = github_request('GET', info['raw_url'], token)
+        value = read_project_json(content)
+    if isinstance(value, dict) and value.get('_encoding') == GIST_CHUNK_ENCODING:
+        project = _load_chunked_gist(value, file_infos, token)
+    else:
+        # Handles older plain JSON and gzip-base64 envelope files.
+        try:
+            project = read_project_json(content)
+        except (ValueError, KeyError) as exc:
+            if not info.get('raw_url'):
+                raise
+            project = read_project_json(github_request('GET', info['raw_url'], token))
     return project, data
 
 
@@ -605,13 +703,21 @@ def gist_name(data):
 def save_gist_project(project, token, target_id=None):
     if not token:
         raise ValueError('Podaj token GitHub lub ustaw GITHUB_TOKEN w Streamlit Secrets.')
-    payload = {'description': 'Band Structure Plotter | ' + project['name'],
-               'files': {PROJECT_FILENAME: {'content': serialize_project(project, for_gist=True).decode('utf-8')}}}
+    files = gist_project_files(project)
+    payload = {'description': 'Band Structure Plotter | ' + project['name'], 'files': files}
     if target_id is None:
         payload['public'] = False
         return gist_api('POST', 'https://api.github.com/gists', token, payload)
     target_id = clean_gist_id(target_id)
-    return gist_api('PATCH', f'https://api.github.com/gists/{target_id}', token, payload)
+    url = f'https://api.github.com/gists/{target_id}'
+    # Remove obsolete chunks after overwriting a project with a smaller version.
+    previous = gist_api('GET', url, token)
+    previous_files = previous.get('files', {})
+    for name in previous_files:
+        if name.startswith(GIST_PART_PREFIX) and name.endswith(GIST_PART_SUFFIX) and name not in files:
+            files[name] = None  # GitHub Gist PATCH: null deletes a file.
+    return gist_api('PATCH', url, token, payload)
+
 
 import math
 
