@@ -271,7 +271,7 @@ def default_panel_config(name, order):
         'energy_ref_base': 0.0, 'energy_ref_soc': 0.0,
         'base_color': '#000000', 'base_line_width': 0.8,
         'base_alpha': 1.0, 'base_style': '-', 'base_label': 'noSOC',
-        'soc_color': '#D62728', 'soc_line_width': 0.8,
+        'soc_color': '#000000', 'soc_line_width': 0.8,
         'soc_alpha': 1.0, 'soc_style': '--', 'soc_label': 'SOC',
         'dos_base_title': 'noSOC', 'dos_soc_title': 'SOC', 'dos_single_title': 'DOS',
         'dos_base': [], 'dos_soc': [],
@@ -280,7 +280,8 @@ def default_panel_config(name, order):
 
 def default_dos_config(name):
     return {'file': name, 'energy_column': 0, 'density_columns': [1],
-            'reference_mode': 'bands', 'energy_ref': 0.0, 'factor': 1.0, 'curves': {}}
+            'reference_mode': 'bands', 'energy_ref': 0.0, 'factor': 1.0,
+            'total_dos_column': None, 'curves': {}}
 
 
 def default_curve_config(name, column, channel, ordinal=0):
@@ -1431,6 +1432,15 @@ def dos_controls(p, channel, sources):
                 key=ui_key(file_scope, f'columns:{cfg["energy_column"]}:{matrix.shape[1]}'))
             if not cfg['density_columns']:
                 st.warning('Wybierz co najmniej jedną kolumnę DOS, aby narysować krzywą z tego pliku.')
+            # Total DOS must be explicitly identified: a plotted PDOS curve is not necessarily TDOS.
+            total_options = [None] + choices
+            if cfg.get('total_dos_column') not in total_options:
+                cfg['total_dos_column'] = None
+            _select('Kolumna total DOS do tabeli przy poziomie Fermiego', 'total_dos_column',
+                    cfg, file_scope, total_options,
+                    lambda i: '— brak / nie jest to plik total DOS —' if i is None else f'{i + 1}: {names[i]}')
+            st.caption('Wybierz rzeczywistą kolumnę całkowitej gęstości stanów. '
+                       'Program nie sumuje kolumn PDOS ani nie zgaduje, która z nich jest total DOS.')
             _select('Energia odniesienia DOS', 'reference_mode', cfg, file_scope, ['bands', 'manual'],
                     lambda x: 'Taka sama jak dla pasm ' + title if x == 'bands' else 'Własna wartość Eref DOS')
             _number('Własne Eref DOS [eV]', 'energy_ref', cfg, file_scope,
@@ -1471,6 +1481,7 @@ def reset_project_widgets(selected_name=None):
     """Start fresh uploader/widget instances after a structural project edit."""
     st.session_state['_bp_revision'] = st.session_state.get('_bp_revision', 0) + 1
     st.session_state.pop('_bp_exports', None)
+    st.session_state.pop('_bp_total_dos_csv', None)
     for key in list(st.session_state.keys()):
         if key.startswith('ui:'):
             del st.session_state[key]
@@ -1723,7 +1734,7 @@ def _document_signature(doc):
 
 
 def export_controls(fig, doc, settings):
-    st.subheader('4. Eksport wykresu')
+    st.subheader('5. Eksport wykresu')
     signature = _document_signature(doc)
     if st.session_state.get('_bp_exports', {}).get('signature') != signature:
         st.session_state.pop('_bp_exports', None)
@@ -1755,7 +1766,7 @@ def export_controls(fig, doc, settings):
 
 
 def save_controls(doc, token):
-    st.subheader('5. Zapis projektu')
+    st.subheader('6. Zapis projektu')
     st.caption('Duże pliki projektu są przygotowywane dopiero po kliknięciu przycisku, '
                'aby nie zajmowały pamięci przy każdym odświeżeniu.')
     signature = _document_signature(doc)
@@ -1813,6 +1824,108 @@ def save_controls(doc, token):
                 st.success(f'Zaktualizowano projekt: {doc["name"]}.')
             except Exception as exc:
                 st.error(str(exc))
+
+
+
+def _dos_at_relative_energy(doc, panel, channel, target_energy):
+    """Interpolate one explicitly selected total DOS column at E-Eref target.
+
+    Return (value, status). No extrapolation, no silent summing of PDOS files.
+    """
+    sources = doc['dos_' + channel + '_files']
+    candidates = []
+    for saved in panel['dos_' + channel]:
+        name = saved.get('file')
+        selected = saved.get('total_dos_column')
+        if name not in sources or selected is None:
+            continue
+        candidates.append((saved, name, selected))
+    if not candidates:
+        return None, 'Nie wybrano kolumny total DOS'
+    if len(candidates) != 1:
+        return None, 'Wybrano total DOS w kilku plikach; pozostaw tylko jeden plik z total DOS dla tego wariantu'
+
+    saved, name, selected = candidates[0]
+    table = cached_dos(sources[name])['data']
+    e_col = saved.get('energy_column', 0)
+    if (not isinstance(selected, int) or isinstance(selected, bool) or
+            not isinstance(e_col, int) or isinstance(e_col, bool) or
+            selected < 0 or selected >= table.shape[1] or
+            e_col < 0 or e_col >= table.shape[1] or e_col == selected):
+        return None, 'Niepoprawna kolumna energii lub total DOS'
+    reference = (panel['energy_ref_' + channel]
+                 if saved.get('reference_mode', 'bands') == 'bands'
+                 else saved.get('energy_ref', 0.0))
+    energies = table[:, e_col].astype(float, copy=False) - float(reference)
+    densities = table[:, selected].astype(float, copy=False)
+    mask = np.isfinite(energies) & np.isfinite(densities)
+    if not np.any(mask):
+        return None, 'Brak skończonych danych DOS'
+    energies = energies[mask]
+    densities = densities[mask]
+    order = np.argsort(energies, kind='stable')
+    energies = energies[order]
+    densities = densities[order]
+    if target_energy < energies[0] or target_energy > energies[-1]:
+        return None, f'Energia poza zakresem pliku {name}'
+    # Average exact duplicate energies rather than rely on undefined np.interp
+    # behavior for repeated x positions.
+    unique, first, counts = np.unique(energies, return_index=True, return_counts=True)
+    if len(unique) != len(energies):
+        densities = np.add.reduceat(densities, first) / counts
+        energies = unique
+    if len(energies) == 1 and not np.isclose(target_energy, energies[0], atol=1e-10):
+        return None, 'Plik zawiera tylko jeden punkt energii'
+    result = float(np.interp(target_energy, energies, densities)) * float(saved.get('factor', 1.0))
+    return result, ''
+
+
+def total_dos_fermi_rows(doc, target_energy=0.0):
+    """One short row per material, independently interpolating noSOC and SOC."""
+    rows = []
+    warnings = []
+    for panel in sorted(doc['panels'], key=lambda p: p['order']):
+        values = {}
+        for channel, label in (('base', 'noSOC'), ('soc', 'SOC')):
+            value, status = _dos_at_relative_energy(doc, panel, channel, target_energy)
+            values[label] = value
+            if status:
+                warnings.append(f'{panel["title"]} / {label}: {status}.')
+        rows.append({'Układ': panel['title'], 'E−Eref (eV)': float(target_energy),
+                     'Total DOS noSOC': values['noSOC'], 'Total DOS SOC': values['SOC']})
+    return rows, warnings
+
+
+def total_dos_table(doc):
+    """Compact Fermi-level total DOS comparison, one material per row."""
+    st.subheader('4. Total DOS na poziomie Fermiego')
+    st.caption('Jedna wartość na układ i wariant; wyznaczana interpolacją liniową '
+               'z wybranej kolumny total DOS. Brak ekstrapolacji poza zakres danych.')
+    target = st.number_input('Energia do odczytu: E−Eref (eV)', value=0.0,
+                             step=0.01, format='%.4f', key='total_dos_fermi_energy')
+    st.caption('Ustaw 0 eV dla poziomu Fermiego tylko wtedy, gdy Eref odpowiada EF '
+               'dla obu wariantów. Gdy Eref jest np. VBM, ustaw właściwe EF−Eref.')
+    rows, warnings = total_dos_fermi_rows(doc, float(target))
+    if not rows:
+        st.info('Dodaj przynajmniej jeden zestaw pasm i przypisz jego pliki total DOS.')
+        return
+    wide_table(rows)
+    if warnings:
+        with st.expander(f'Uwagi do odczytu total DOS ({len(warnings)})'):
+            for note in warnings:
+                st.warning(note)
+    import csv as _csv
+    output = io.StringIO()
+    writer = _csv.writer(output)
+    writer.writerow(['Uklad', 'E_minus_Eref_eV', 'Total_DOS_noSOC', 'Total_DOS_SOC'])
+    for row in rows:
+        writer.writerow([row['Układ'], format(row['E−Eref (eV)'], '.12g'),
+                         '' if row['Total DOS noSOC'] is None else format(row['Total DOS noSOC'], '.12g'),
+                         '' if row['Total DOS SOC'] is None else format(row['Total DOS SOC'], '.12g')])
+    st.download_button('Pobierz tabelę Total DOS przy wybranej energii (CSV)',
+                       data=output.getvalue().encode('utf-8-sig'),
+                       file_name='total_DOS_Fermi.csv', mime='text/csv',
+                       key='download_total_dos_fermi_csv')
 
 
 def main():
@@ -1873,6 +1986,7 @@ def main():
         records = make_panel_records(doc)
         figure = make_figure(records, settings)
         show_figure_preview(figure)
+        total_dos_table(doc)
         export_controls(figure, doc, settings)
     except Exception as exc:
         st.error('Nie można narysować figury: ' + str(exc))
