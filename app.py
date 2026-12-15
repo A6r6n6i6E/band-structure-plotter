@@ -1940,7 +1940,7 @@ def total_dos_table(doc):
     st.caption('Jedna wartość na układ i wariant; wyznaczana interpolacją liniową '
                'z wybranej kolumny total DOS. Brak ekstrapolacji poza zakres danych.')
     target = st.number_input('Energia do odczytu: E−Eref (eV)', value=0.0,
-                             step=0.01, format='%.4f', key='total_dos_fermi_energy')
+                             step=0.01, format='%.2f', key='total_dos_fermi_energy')
     st.caption('Ustaw 0 eV dla poziomu Fermiego tylko wtedy, gdy Eref odpowiada EF '
                'dla obu wariantów. Gdy Eref jest np. VBM, ustaw właściwe EF−Eref.')
     rows, warnings = total_dos_fermi_rows(doc, float(target))
@@ -1957,9 +1957,9 @@ def total_dos_table(doc):
     writer = _csv.writer(output)
     writer.writerow(['Uklad', 'E_minus_Eref_eV', 'Total_DOS_noSOC', 'Total_DOS_SOC'])
     for row in rows:
-        writer.writerow([row['Układ'], format(row['E−Eref (eV)'], '.12g'),
-                         '' if row['Total DOS noSOC'] is None else format(row['Total DOS noSOC'], '.12g'),
-                         '' if row['Total DOS SOC'] is None else format(row['Total DOS SOC'], '.12g')])
+        writer.writerow([row['Układ'], format(row['E−Eref (eV)'], '.2f'),
+                         '' if row['Total DOS noSOC'] is None else format(row['Total DOS noSOC'], '.2f'),
+                         '' if row['Total DOS SOC'] is None else format(row['Total DOS SOC'], '.2f')])
     st.download_button('Pobierz tabelę Total DOS przy wybranej energii (CSV)',
                        data=output.getvalue().encode('utf-8-sig'),
                        file_name='total_DOS_Fermi.csv', mime='text/csv',
