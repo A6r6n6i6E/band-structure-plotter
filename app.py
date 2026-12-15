@@ -1947,7 +1947,23 @@ def total_dos_table(doc):
     if not rows:
         st.info('Dodaj przynajmniej jeden zestaw pasm i przypisz jego pliki total DOS.')
         return
-    wide_table(rows)
+    formatted_rows = []
+
+    for row in rows:
+    	formatted_rows.append({
+    	    'Układ': row['Układ'],
+    	    'E−Eref (eV)': f"{row['E−Eref (eV)']:.2f}",
+    	    'Total DOS noSOC': (
+    	        f"{row['Total DOS noSOC']:.2f}"
+    	        if row['Total DOS noSOC'] is not None else '—'
+    	    ),
+    	    'Total DOS SOC': (
+    	        f"{row['Total DOS SOC']:.2f}"
+    	        if row['Total DOS SOC'] is not None else '—'
+    	    )
+    	})
+
+wide_table(formatted_rows)
     if warnings:
         with st.expander(f'Uwagi do odczytu total DOS ({len(warnings)})'):
             for note in warnings:
