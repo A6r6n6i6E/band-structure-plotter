@@ -294,26 +294,24 @@ def default_curve_config(name, column, channel, ordinal=0):
 
 
 def auto_total_dos_column(column_names, energy_column=0):
-    """Find an unambiguous `tot` header; never guess PDOS columns."""
-    matches = [index for index, name in enumerate(column_names)
-               if index != energy_column and
-               re.fullmatch(r'\s*tot(?:\s*(?:\[[^\]]+\]|\([^)]*\)))?\s*',
-                            str(name), flags=re.IGNORECASE)]
-    return matches[0] if len(matches) == 1 else None
+    """Detect an unambiguous total DOS column (tot, DOS_total, total_DOS, etc.)."""
+    matches = [i for i, name in enumerate(column_names)
+               if i != energy_column and 'tot' in str(name).casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    # Prefer exactly named `tot` when several headers contain the fragment.
+    exact = [i for i in matches if re.fullmatch(r'\s*tot\s*', str(column_names[i]), flags=re.IGNORECASE)]
+    return exact[0] if len(exact) == 1 else None
 
 
 def migrate_legacy_dos_color(curve, name, column, channel, ordinal):
-    """Change only the untouched old SOC default, leaving custom colors intact."""
+    """Convert old red first SOC DOS curve to black; preserve other colors."""
     if channel != 'soc' or ordinal != 0:
-        return curve
-    old_default = {
-        'label': f'{Path(name).stem} · {column + 1}',
-        'color': '#D62728', 'line_width': 0.8,
-        'line_style': '--', 'alpha': 1.0,
-    }
-    if all(curve.get(key, value) == value for key, value in old_default.items()):
+        return False
+    if str(curve.get('color', '')).lower() == '#d62728':
         curve['color'] = '#000000'
-    return curve
+        return True
+    return False
 
 
 def new_document():
@@ -1462,11 +1460,15 @@ def dos_controls(p, channel, sources):
             if cfg.get('total_dos_column') not in total_options:
                 cfg['total_dos_column'] = None
             if cfg['total_dos_column'] is None:
-                cfg['total_dos_column'] = auto_total_dos_column(names, cfg['energy_column'])
+                detected = auto_total_dos_column(names, cfg['energy_column'])
+                if detected is not None:
+                    cfg['total_dos_column'] = detected
+                    # Override stale widget selection from a previous app version.
+                    st.session_state[ui_key(file_scope, 'total_dos_column')] = detected
             _select('Kolumna total DOS do tabeli przy poziomie Fermiego', 'total_dos_column',
                     cfg, file_scope, total_options,
                     lambda i: '— brak / nie jest to plik total DOS —' if i is None else f'{i + 1}: {names[i]}')
-            st.caption('Kolumna o nazwie „tot” jest wybierana automatycznie (bez rozróżniania wielkości liter). '
+            st.caption('Kolumna z fragmentem „tot” w nazwie (np. DOS_total) jest wybierana automatycznie. '
                        'Jeśli jej nie ma, wybierz kolumnę ręcznie. Program nie sumuje kolumn PDOS.')
             _select('Energia odniesienia DOS', 'reference_mode', cfg, file_scope, ['bands', 'manual'],
                     lambda x: 'Taka sama jak dla pasm ' + title if x == 'bands' else 'Własna wartość Eref DOS')
@@ -1480,8 +1482,11 @@ def dos_controls(p, channel, sources):
             for col in cfg['density_columns']:
                 curve = default_curve_config(name, col, channel, curve_count)
                 curve.update(cfg['curves'].get(str(col), {}))
-                migrate_legacy_dos_color(curve, name, col, channel, curve_count)
+                migrated = migrate_legacy_dos_color(curve, name, col, channel, curve_count)
                 curve_scope = file_scope + ':curve:' + str(col)
+                # Streamlit widget state overrides its value= argument; migrate that too.
+                if migrated:
+                    st.session_state[ui_key(curve_scope, 'color')] = '#000000'
                 st.markdown(f'**Krzywa z kolumny {col + 1}**')
                 _text('Nazwa w legendzie', 'label', curve, curve_scope)
                 a, b = st.columns(2)
