@@ -271,7 +271,7 @@ def default_panel_config(name, order):
         'energy_ref_base': 0.0, 'energy_ref_soc': 0.0,
         'base_color': '#000000', 'base_line_width': 0.8,
         'base_alpha': 1.0, 'base_style': '-', 'base_label': 'noSOC',
-        'soc_color': '#000000', 'soc_line_width': 0.8,
+        'soc_color': '#D62728', 'soc_line_width': 0.8,
         'soc_alpha': 1.0, 'soc_style': '--', 'soc_label': 'SOC',
         'dos_base_title': 'noSOC', 'dos_soc_title': 'SOC', 'dos_single_title': 'DOS',
         'dos_base': [], 'dos_soc': [],
@@ -285,11 +285,35 @@ def default_dos_config(name):
 
 
 def default_curve_config(name, column, channel, ordinal=0):
-    palette = ['#000000' if channel == 'base' else '#D62728',
+    palette = ['#000000',
                '#377EB8', '#4DAF4A', '#984EA3', '#FF7F00', '#A65628']
     return {'label': f'{Path(name).stem} · {column + 1}',
             'color': palette[ordinal % len(palette)], 'line_width': 0.8,
             'line_style': '-' if channel == 'base' else '--', 'alpha': 1.0}
+
+
+
+def auto_total_dos_column(column_names, energy_column=0):
+    """Find an unambiguous `tot` header; never guess PDOS columns."""
+    matches = [index for index, name in enumerate(column_names)
+               if index != energy_column and
+               re.fullmatch(r'\s*tot(?:\s*(?:\[[^\]]+\]|\([^)]*\)))?\s*',
+                            str(name), flags=re.IGNORECASE)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def migrate_legacy_dos_color(curve, name, column, channel, ordinal):
+    """Change only the untouched old SOC default, leaving custom colors intact."""
+    if channel != 'soc' or ordinal != 0:
+        return curve
+    old_default = {
+        'label': f'{Path(name).stem} · {column + 1}',
+        'color': '#D62728', 'line_width': 0.8,
+        'line_style': '--', 'alpha': 1.0,
+    }
+    if all(curve.get(key, value) == value for key, value in old_default.items()):
+        curve['color'] = '#000000'
+    return curve
 
 
 def new_document():
@@ -734,6 +758,7 @@ def build_dos_curves(configs, tables, band_reference, channel):
         for column in columns:
             style = default_curve_config(cfg['file'], column, channel, len(result))
             style.update(cfg.get('curves', {}).get(str(column), {}))
+            migrate_legacy_dos_color(style, cfg['file'], column, channel, len(result))
             if (not mpl.colors.is_color_like(style['color']) or style['line_style'] not in LINE_STYLES.values() or
                 not 0 <= float(style['alpha']) <= 1 or float(style['line_width']) <= 0):
                 raise ValueError('Nieprawidłowy styl krzywej DOS.')
@@ -1432,15 +1457,17 @@ def dos_controls(p, channel, sources):
                 key=ui_key(file_scope, f'columns:{cfg["energy_column"]}:{matrix.shape[1]}'))
             if not cfg['density_columns']:
                 st.warning('Wybierz co najmniej jedną kolumnę DOS, aby narysować krzywą z tego pliku.')
-            # Total DOS must be explicitly identified: a plotted PDOS curve is not necessarily TDOS.
+            # Select the unique 'tot' column by default; PDOS is never summed.
             total_options = [None] + choices
             if cfg.get('total_dos_column') not in total_options:
                 cfg['total_dos_column'] = None
+            if cfg['total_dos_column'] is None:
+                cfg['total_dos_column'] = auto_total_dos_column(names, cfg['energy_column'])
             _select('Kolumna total DOS do tabeli przy poziomie Fermiego', 'total_dos_column',
                     cfg, file_scope, total_options,
                     lambda i: '— brak / nie jest to plik total DOS —' if i is None else f'{i + 1}: {names[i]}')
-            st.caption('Wybierz rzeczywistą kolumnę całkowitej gęstości stanów. '
-                       'Program nie sumuje kolumn PDOS ani nie zgaduje, która z nich jest total DOS.')
+            st.caption('Kolumna o nazwie „tot” jest wybierana automatycznie (bez rozróżniania wielkości liter). '
+                       'Jeśli jej nie ma, wybierz kolumnę ręcznie. Program nie sumuje kolumn PDOS.')
             _select('Energia odniesienia DOS', 'reference_mode', cfg, file_scope, ['bands', 'manual'],
                     lambda x: 'Taka sama jak dla pasm ' + title if x == 'bands' else 'Własna wartość Eref DOS')
             _number('Własne Eref DOS [eV]', 'energy_ref', cfg, file_scope,
@@ -1453,6 +1480,7 @@ def dos_controls(p, channel, sources):
             for col in cfg['density_columns']:
                 curve = default_curve_config(name, col, channel, curve_count)
                 curve.update(cfg['curves'].get(str(col), {}))
+                migrate_legacy_dos_color(curve, name, col, channel, curve_count)
                 curve_scope = file_scope + ':curve:' + str(col)
                 st.markdown(f'**Krzywa z kolumny {col + 1}**')
                 _text('Nazwa w legendzie', 'label', curve, curve_scope)
@@ -1837,7 +1865,12 @@ def _dos_at_relative_energy(doc, panel, channel, target_energy):
     for saved in panel['dos_' + channel]:
         name = saved.get('file')
         selected = saved.get('total_dos_column')
-        if name not in sources or selected is None:
+        if name not in sources:
+            continue
+        if selected is None:
+            table_info = cached_dos(sources[name])
+            selected = auto_total_dos_column(table_info['column_names'], saved.get('energy_column', 0))
+        if selected is None:
             continue
         candidates.append((saved, name, selected))
     if not candidates:
